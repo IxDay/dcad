@@ -22,9 +22,10 @@ import gui.agent : AgentBridge, AgentChatMessage, AgentEvent, AgentEventType,
                    AgentPatchStore, AgentPermissionEffect, AgentPermissions,
                    AgentPermissionRequest, AgentPermissionRule, AgentRole,
                    AgentSessionRunner, AgentToolRegistry, agentCacheDir,
-                   agentHistoryFilePath, appendAgentHistory, bigPickleModel,
-                   chatCompletionsURL, decodeAgentLine, decodeAgentEvent,
-                   isAgentStreamDone, makeChatRequest, parseChatCompletionChunk,
+                   agentHistoryFilePath, agentModelName, appendAgentHistory,
+                   bigPickleModel, chatCompletionsURL, decodeAgentLine,
+                   decodeAgentEvent, freeAgentModels, isAgentStreamDone,
+                   isFreeAgentModel, makeChatRequest, parseChatCompletionChunk,
                    projectAgentEvent, makeSessionId, PromptHistory,
                    promptHistoryEntries, readAgentHistory,
                    writeAgentHistorySnapshot;
@@ -327,16 +328,22 @@ int main(string[] args)
     auto commandsPrompt = parseAgentCommand("  /Commands  ");
     auto authPrompt = parseAgentCommand(
         "/auth test-key http://127.0.0.1:1/v1");
+    auto modelsPrompt = parseAgentCommand("/models deepseek-v4.1-flash-free");
     auto authArgs = agentCommandArgs(authPrompt.args);
+    auto modelArgs = agentCommandArgs(modelsPrompt.args);
     auto help = agentCommandHelp();
     if (plainPrompt.valid ||
         !commandsPrompt.valid || commandsPrompt.name != "commands" ||
         !authPrompt.valid || authPrompt.name != "auth" ||
+        !modelsPrompt.valid || modelsPrompt.name != "models" ||
+        modelArgs.length != 1 ||
+        modelArgs[0] != "deepseek-v4.1-flash-free" ||
         authArgs.length != 2 || authArgs[0] != "test-key" ||
         authArgs[1] != "http://127.0.0.1:1/v1" ||
         !help.canFind("/stop") || !help.canFind("/diff") ||
         !help.canFind("/keep") || !help.canFind("/undo") ||
-        !help.canFind("/auth") || !help.canFind("/status"))
+        !help.canFind("/models") || !help.canFind("/auth") ||
+        !help.canFind("/status"))
     {
         stderr.writeln("agent slash command parsing failed");
         return 1;
@@ -456,6 +463,16 @@ int main(string[] args)
         return 1;
     }
 
+    if (freeAgentModels.length < 2 ||
+        !isFreeAgentModel(bigPickleModel) ||
+        !isFreeAgentModel("deepseek-v4.1-flash-free") ||
+        isFreeAgentModel("claude-opus-5") ||
+        agentModelName(bigPickleModel) != "Big Pickle")
+    {
+        stderr.writeln("free model catalog is wrong");
+        return 1;
+    }
+
     // Permission rules keep upstream last-match-wins and multi-resource
     // precedence, and saved approvals cannot override a configured deny.
     auto permissions = new AgentPermissions();
@@ -551,7 +568,8 @@ int main(string[] args)
     auto transport = new AgentMemoryTransport([toolResponse, finalResponse]);
     auto runner = new AgentSessionRunner(
         transport, tools, new AgentPermissions(),
-        AgentCredential("test-key", "http://127.0.0.1:1/v1"),
+        AgentCredential("test-key", "http://127.0.0.1:1/v1",
+                        "deepseek-v4.1-flash-free"),
         toolProject, "ses-runner");
 
     AgentEvent[] events;
@@ -606,6 +624,8 @@ int main(string[] args)
             sawToolResultMessage = true;
     }
     if (!sawToolCallMessage || !sawToolResultMessage ||
+        agentStringField(continuation, "model") !=
+            "deepseek-v4.1-flash-free" ||
         wireTools.length == 0 ||
         agentStringField(wireTools[0], "type") != "function" ||
         agentStringField(agentField(wireTools[0], "function"), "name").length == 0)
@@ -804,6 +824,7 @@ int main(string[] args)
     immutable savedConfigDir = environment.get("DCAD_AGENT_CONFIG_DIR", "");
     immutable savedKey = environment.get("DCAD_AGENT_API_KEY", "");
     immutable savedURL = environment.get("DCAD_AGENT_BASE_URL", "");
+    immutable savedModel = environment.get("DCAD_AGENT_MODEL", "");
     scope(exit)
     {
         if (savedConfigDir.length) environment["DCAD_AGENT_CONFIG_DIR"] = savedConfigDir;
@@ -812,37 +833,46 @@ int main(string[] args)
         else environment.remove("DCAD_AGENT_API_KEY");
         if (savedURL.length) environment["DCAD_AGENT_BASE_URL"] = savedURL;
         else environment.remove("DCAD_AGENT_BASE_URL");
+        if (savedModel.length) environment["DCAD_AGENT_MODEL"] = savedModel;
+        else environment.remove("DCAD_AGENT_MODEL");
     }
     environment["DCAD_AGENT_CONFIG_DIR"] = "";
     environment["DCAD_AGENT_API_KEY"] = "";
     environment["DCAD_AGENT_BASE_URL"] = "";
+    environment["DCAD_AGENT_MODEL"] = "";
     immutable configProject = buildPath(workDir, "config-project");
     mkdirRecurse(configProject);
     auto credentials = new AgentCredentials();
-    credentials.save(AgentCredential("test-key", "http://127.0.0.1:1/v1"),
-                     configProject);
+    credentials.save(AgentCredential("test-key", "http://127.0.0.1:1/v1",
+                                     "mimo-v2.6-flash-free"), configProject);
     immutable configFile = buildPath(configProject, ".dcad", "config.toml");
     auto stored = credentials.load(configProject);
     auto freeDefault = credentials.load(buildPath(workDir, "no-config"));
     environment["DCAD_AGENT_API_KEY"] = "env-key";
+    environment["DCAD_AGENT_MODEL"] = "beam-free";
     auto overridden = credentials.load(configProject);
     if (!exists(configFile) ||
         !stored.hasKey || stored.apiKey != "test-key" ||
         stored.baseURL != "http://127.0.0.1:1/v1" ||
+        stored.model != "mimo-v2.6-flash-free" ||
         freeDefault.apiKey != publicAgentAPIKey ||
+        freeDefault.model != bigPickleModel ||
         overridden.apiKey != "env-key" ||
+        overridden.model != "beam-free" ||
         defaultAgentBaseURL != "https://opencode.ai/inference/openai/v1")
     {
         stderr.writeln("project-local agent config failed");
         return 1;
     }
     environment["DCAD_AGENT_API_KEY"] = "";
+    environment["DCAD_AGENT_MODEL"] = "";
 
     // The override relocates config.toml for automation and CI.
     environment["DCAD_AGENT_CONFIG_DIR"] = buildPath(workDir, "agent-config");
     credentials.save(AgentCredential("override-key", defaultAgentBaseURL));
     auto overriddenDir = credentials.load();
     if (overriddenDir.apiKey != "override-key" ||
+        overriddenDir.model != bigPickleModel ||
         !exists(buildPath(workDir, "agent-config", "config.toml")))
     {
         stderr.writeln("DCAD_AGENT_CONFIG_DIR override failed");

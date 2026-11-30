@@ -95,7 +95,9 @@ final class AgentSessionRunner
             request.url = chatCompletionsURL(credential.baseURL);
             request.headers["Authorization"] = "Bearer " ~ credential.apiKey;
             request.headers["Content-Type"] = "application/json";
-            request.body = makeChatRequest(bigPickleModel, messages,
+            immutable model = credential.model.length
+                ? credential.model : bigPickleModel;
+            request.body = makeChatRequest(model, messages,
                                            JSONValue(tools.toolSchemas)).toString();
 
             auto parser = new AgentSSEParser();

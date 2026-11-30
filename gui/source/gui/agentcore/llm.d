@@ -17,6 +17,50 @@ import gui.agentcore.schema : AgentFinishReason, AgentTokenUsage,
 /// Wire model ID. The inference endpoint rejects the provider-qualified form.
 enum bigPickleModel = "big-pickle";
 
+struct AgentModelInfo
+{
+    string id;
+    string name;
+}
+
+/// Free chat models exposed by the OpenCode inference endpoint. Only these are
+/// selectable without a paid subscription.
+enum AgentModelInfo[] freeAgentModels = [
+    AgentModelInfo("big-pickle", "Big Pickle"),
+    AgentModelInfo("mimo-v2.6-flash-free", "MiMo-V2.6-Flash Free"),
+    AgentModelInfo("deepseek-v4.1-flash-free", "DeepSeek V4.1 Flash Free"),
+    AgentModelInfo("iceman-free", "Iceman Free"),
+    AgentModelInfo("beam-free", "Beam Free"),
+    AgentModelInfo("flint-40b-free", "Flint 40B Free"),
+    AgentModelInfo("nemotron-3.5-super-vl-free", "Nemotron 3.5 Super VL Free"),
+    AgentModelInfo("nemotron-3.5-lightning-free", "Nemotron 3.5 Lightning Free"),
+    AgentModelInfo("hy4-flash-free", "Hy4 Flash Free"),
+    AgentModelInfo("seaglass-alpha-free", "Seaglass Alpha Free"),
+];
+
+bool isFreeAgentModel(string id)
+{
+    foreach (model; freeAgentModels)
+        if (model.id == id) return true;
+    return false;
+}
+
+string agentModelName(string id)
+{
+    foreach (model; freeAgentModels)
+        if (model.id == id) return model.name;
+    return id;
+}
+
+string freeAgentModelHelp(string active)
+{
+    string result;
+    foreach (model; freeAgentModels)
+        result ~= (model.id == active ? "* " : "  ") ~ model.id
+               ~ " - " ~ model.name ~ "\n";
+    return result;
+}
+
 struct AgentChatMessage
 {
     string role;

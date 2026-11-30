@@ -19,8 +19,10 @@ public import gui.agentcore.history : AgentHistoryEntry, appendAgentHistory,
                                 PromptHistory, promptHistoryEntries,
                                 readAgentHistory, writeAgentHistorySnapshot;
 public import gui.agentcore.llm : AgentChatMessage, AgentCompletionChunk,
-                                bigPickleModel, chatCompletionsURL,
-                                isAgentStreamDone, makeChatRequest,
+                                AgentModelInfo, agentModelName, bigPickleModel,
+                                chatCompletionsURL, freeAgentModelHelp,
+                                freeAgentModels, isAgentStreamDone,
+                                isFreeAgentModel, makeChatRequest,
                                 parseChatCompletionChunk;
 public import gui.agentcore.credentials : AgentCredential, AgentCredentials,
                                 defaultAgentBaseURL, publicAgentAPIKey;
@@ -555,6 +557,16 @@ final class AgentBridge
         auto saved = (new AgentCredentials()).load(projectRoot);
         saved.apiKey = strip(apiKey);
         saved.baseURL = strip(baseURL);
+        (new AgentCredentials()).save(saved, projectRoot);
+    }
+
+    /// Persist the selected free model without touching credentials or URL.
+    void saveModel(string model)
+    {
+        model = strip(model);
+        if (!model.length) return;
+        auto saved = (new AgentCredentials()).load(projectRoot);
+        saved.model = model;
         (new AgentCredentials()).save(saved, projectRoot);
     }
 

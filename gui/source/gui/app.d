@@ -21,8 +21,8 @@ import std.process : environment;
 import core.thread.osthread : Thread;
 import core.time : dur;
 
-import gui.agent : AgentBridge, AgentRole, PromptHistory, bigPickleModel,
-                   defaultAgentBaseURL;
+import gui.agent : AgentBridge, AgentRole, PromptHistory, agentModelName,
+                   defaultAgentBaseURL, freeAgentModelHelp, isFreeAgentModel;
 import gui.agent_commands : parseAgentCommand, agentCommandArgs,
                             agentCommandHelp;
 import gui.agentcore.native_transport : AgentNativeTransport;
@@ -52,6 +52,7 @@ private bool g_projectLoading;
 private struct AgentPromptHistoryContext
 {
     PromptHistory* history;
+    bool handled;
 }
 
 private AgentPromptHistoryContext g_agentPromptHistoryContext;
@@ -79,6 +80,7 @@ extern(C) int dcad_agent_prompt_history(int key, char* buf, int bufSize,
         if (replacement.length >= cast(size_t) bufSize) return 0;
         buf[0 .. replacement.length] = replacement[];
         buf[replacement.length] = '\0';
+        context.handled = true;
         return 1;
     }
     catch (Throwable)
@@ -566,9 +568,18 @@ void main(string[] args)
     agentPromptHistory.setEntries(agent.promptHistory());
     g_agentPromptHistoryContext.history = &agentPromptHistory;
     scope(exit) g_agentPromptHistoryContext.history = null;
+    bool agentPromptFocus;
+
+    void setAgentPrompt(string text)
+    {
+        immutable count = text.length < agentPrompt.length - 1
+            ? text.length : agentPrompt.length - 1;
+        agentPrompt[0 .. count] = text[0 .. count];
+        agentPrompt[count] = '\0';
+        agentPromptFocus = true;
+    }
 
     bool showAgentDiff;
-    bool agentPromptFocus;
 
     int currentTab;
     ulong agentRevision = agent.revision;
@@ -590,6 +601,23 @@ void main(string[] args)
                 lsp.changeDocument(currentFile, restored);
             }
         }
+    }
+
+    bool setAgentModel(string id)
+    {
+        id = id.strip;
+        auto cred = agent.credential();
+        if (!isFreeAgentModel(id))
+        {
+            agent.note("Unknown or paid model: " ~ (id.length ? id : "(none)") ~
+                       "\nOnly free models are selectable.\n" ~
+                       freeAgentModelHelp(cred.model));
+            return false;
+        }
+        agent.saveModel(id);
+        agent.note("Model set to " ~ id ~ " (" ~ agentModelName(id) ~ ")" ~
+                   "\nThe next prompt uses this model.");
+        return true;
     }
 
     void runAgentCommand(string input)
@@ -625,11 +653,32 @@ void main(string[] args)
                 else
                     undoAgentChange();
                 break;
+            case "models":
+            {
+                auto parts = agentCommandArgs(command.args);
+                if (parts.length)
+                {
+                    setAgentModel(parts[0]);
+                    break;
+                }
+                auto cred = agent.credential();
+                agent.note("Free models (current: " ~ cred.model ~ ")\n" ~
+                           freeAgentModelHelp(cred.model) ~
+                           "\nUse /models <id> to switch.");
+                break;
+            }
             case "model":
             {
+                auto parts = agentCommandArgs(command.args);
+                if (parts.length)
+                {
+                    setAgentModel(parts[0]);
+                    break;
+                }
                 auto cred = agent.credential();
-                agent.note("Model: " ~ bigPickleModel ~ "\nEndpoint: " ~
-                           (cred.baseURL.length ? cred.baseURL : defaultAgentBaseURL));
+                agent.note("Model: " ~ cred.model ~ "\nEndpoint: " ~
+                           (cred.baseURL.length ? cred.baseURL : defaultAgentBaseURL) ~
+                           "\nUse /models to list free models.");
                 break;
             }
             case "auth":
@@ -1238,6 +1287,7 @@ void main(string[] args)
                     dcad_gui_set_keyboard_focus_here();
                     agentPromptFocus = false;
                 }
+                g_agentPromptHistoryContext.handled = false;
                 bool submit = dcad_gui_input_text_multiline_plain_history(
                     "##agent-prompt", agentPrompt.ptr,
                     cast(int) agentPrompt.length, ww - px(24), px(64),
@@ -1248,6 +1298,24 @@ void main(string[] args)
                     inputTextFlagsCallbackHistory,
                     &dcad_agent_prompt_history,
                     &g_agentPromptHistoryContext) != 0;
+
+                // The InputText callback is the primary path; this fallback
+                // keeps history navigation working on ImGui backends that
+                // route Up/Down before invoking the callback.
+                if (dcad_gui_is_item_active() != 0 &&
+                    !g_agentPromptHistoryContext.handled)
+                {
+                    string replacement;
+                    if (dcad_gui_key_chord_pressed(keyUpArrow) != 0)
+                        replacement = agentPromptHistory.previous(
+                            fromStringz(agentPrompt.ptr).idup);
+                    else if (dcad_gui_key_chord_pressed(keyDownArrow) != 0)
+                        replacement = agentPromptHistory.next();
+                    if (replacement.length &&
+                        replacement != fromStringz(agentPrompt.ptr))
+                        setAgentPrompt(replacement);
+                }
+
                 if (dcad_gui_is_item_active() != 0 &&
                     dcad_gui_key_chord_pressed(keyEnter) != 0)
                     submit = true;

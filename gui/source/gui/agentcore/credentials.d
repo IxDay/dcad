@@ -14,6 +14,7 @@ import std.path : dirName;
 import std.process : environment;
 import std.array : join;
 import std.string : strip, splitLines;
+import gui.agentcore.llm : bigPickleModel;
 import gui.agentcore.paths : agentConfigPath;
 
 enum defaultAgentBaseURL = "https://opencode.ai/inference/openai/v1";
@@ -27,6 +28,7 @@ struct AgentCredential
 {
     string apiKey = publicAgentAPIKey;
     string baseURL = defaultAgentBaseURL;
+    string model = bigPickleModel;
 
     bool hasKey() const @property
     {
@@ -60,6 +62,9 @@ final class AgentCredentials
                         case "base_url":
                             if (value.length) result.baseURL = value;
                             break;
+                        case "model":
+                            if (value.length) result.model = value;
+                            break;
                         default:
                             break;
                     }
@@ -75,8 +80,11 @@ final class AgentCredentials
         if (envKey.length) result.apiKey = envKey;
         auto envURL = environment.get("DCAD_AGENT_BASE_URL", "");
         if (envURL.length) result.baseURL = envURL;
+        auto envModel = environment.get("DCAD_AGENT_MODEL", "");
+        if (envModel.length) result.model = envModel;
         if (!result.apiKey.length) result.apiKey = publicAgentAPIKey;
         if (!result.baseURL.length) result.baseURL = defaultAgentBaseURL;
+        if (!result.model.length) result.model = bigPickleModel;
         return result;
     }
 
@@ -85,8 +93,9 @@ final class AgentCredentials
         auto path = agentConfigPath(projectRoot);
         mkdirRecurse(dirName(path));
 
-        // The same file also stores project metadata. Replace only the two
-        // credential keys so `/auth` cannot erase `name`, `entry` or comments.
+        // The same file also stores project metadata. Replace only the agent
+        // keys so `/auth` and `/models` cannot erase `name`, `entry` or
+        // comments.
         string[] kept;
         if (exists(path))
         {
@@ -99,7 +108,8 @@ final class AgentCredentials
                     if (equal >= 0)
                     {
                         auto key = strip(line[0 .. equal]);
-                        if (key == "api_key" || key == "base_url")
+                        if (key == "api_key" || key == "base_url" ||
+                            key == "model")
                             continue;
                     }
                     kept ~= raw;
@@ -119,7 +129,10 @@ final class AgentCredentials
                                          : publicAgentAPIKey) ~ "\n"
              ~ "base_url = " ~ quoteToml(credential.baseURL.length
                                          ? credential.baseURL
-                                         : defaultAgentBaseURL) ~ "\n";
+                                         : defaultAgentBaseURL) ~ "\n"
+             ~ "model = " ~ quoteToml(credential.model.length
+                                      ? credential.model
+                                      : bigPickleModel) ~ "\n";
 
         auto temporary = path ~ ".tmp";
         write(temporary, text);

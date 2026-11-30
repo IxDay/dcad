@@ -58,7 +58,8 @@ string agentCommandHelp()
          ~ "/diff                show or hide the staged diff\n"
          ~ "/keep                keep staged edits\n"
          ~ "/undo                revert staged edits\n"
-         ~ "/model               show the active model and endpoint\n"
+         ~ "/models [id]         list free models or switch model\n"
+         ~ "/model [id]          show the active model or switch it\n"
          ~ "/auth <key|public>   save key/URL in .dcad/config.toml\n"
          ~ "/status              show session and agent state\n";
 }
