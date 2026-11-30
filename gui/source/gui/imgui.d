@@ -45,9 +45,12 @@ enum int inputTextFlagsReadOnly = 1 << 9;
 enum int inputTextFlagsPassword = 1 << 10;
 enum int inputTextFlagsNoHorizontalScroll = 1 << 15;
 enum int inputTextFlagsElideLeft = 1 << 17;
+enum int inputTextFlagsCallbackHistory = 1 << 19;
 enum int inputTextFlagsWordWrap = 1 << 24;
 
 // ImGuiKey values (1.93): named keys start at 512.
+enum int keyUpArrow = 515;
+enum int keyDownArrow = 516;
 enum int keySpace = 524;
 enum int keyEnter = 525;
 enum int keyEscape = 526;
@@ -71,6 +74,8 @@ struct DcadMesh
 /// nothrow/@nogc attributes: New Project opens dialogs and writes files.
 alias ShaderMenuCallback = extern(C) void function(int);
 alias NewProjectCallback = extern(C) void function();
+alias AgentHistoryCallback = extern(C) int function(int key, char* buf,
+                                                    int bufSize, void* userData);
 
 extern(C) nothrow @nogc void dcad_install_native_menu(
     void* window, void* display, ShaderMenuCallback onShader,
@@ -160,6 +165,9 @@ extern(C) nothrow @nogc
     int  dcad_gui_input_text_multiline_plain(const(char)* label, char* buf,
                                              int bufSize, float w, float h,
                                              int flags);
+    int  dcad_gui_input_text_multiline_plain_history(
+             const(char)* label, char* buf, int bufSize, float w, float h,
+             int flags, AgentHistoryCallback callback, void* userData);
     int  dcad_gui_input_text(const(char)* label, char* buf, int bufSize,
                              float w, int flags);
     void dcad_gui_begin_disabled(int disabled);

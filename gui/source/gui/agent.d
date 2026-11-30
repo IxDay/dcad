@@ -16,6 +16,7 @@ public import gui.agentcore.messages : AgentMessage, AgentRole;
 public import gui.agentcore.events : AgentEvent, AgentEventType,
                                 decodeAgentEvent, projectAgentEvent;
 public import gui.agentcore.history : AgentHistoryEntry, appendAgentHistory,
+                                PromptHistory, promptHistoryEntries,
                                 readAgentHistory, writeAgentHistorySnapshot;
 public import gui.agentcore.llm : AgentChatMessage, AgentCompletionChunk,
                                 bigPickleModel, chatCompletionsURL,
@@ -51,6 +52,7 @@ import gui.agentcore.runner : AgentSessionRunner;
 import gui.agentcore.tools : AgentToolRegistry;
 import gui.agentcore.transport : AgentTransport;
 import std.algorithm : startsWith;
+import std.algorithm.searching : canFind;
 import core.sync.mutex : Mutex;
 import core.thread.osthread : Thread;
 import std.conv : to;
@@ -529,6 +531,22 @@ final class AgentBridge
     AgentCredential credential()
     {
         return (new AgentCredentials()).load(projectRoot);
+    }
+
+    /// User prompts available to the Agent input history, oldest first. The
+    /// persisted file is the source of truth; live messages cover prompts that
+    /// have not been flushed yet.
+    string[] promptHistory()
+    {
+        if (!projectRoot.length) return null;
+        string[] result = promptHistoryEntries(projectRoot);
+        foreach (message; messages)
+        {
+            if (message.role != AgentRole.user) continue;
+            immutable text = strip(message.text);
+            if (text.length && !canFind(result, text)) result ~= text;
+        }
+        return result;
     }
 
     /// Persist credentials beside the project history in `.dcad/config.toml`.

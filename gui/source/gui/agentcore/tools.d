@@ -366,10 +366,14 @@ final class AgentToolRegistry
         foreach (name; names)
         {
             auto tool = tools[name];
+            JSONValue[string] functionObj;
+            functionObj["name"] = JSONValue(tool.name);
+            functionObj["description"] = JSONValue(tool.description);
+            functionObj["parameters"] = tool.inputSchema();
+
             JSONValue[string] entry;
-            entry["name"] = JSONValue(tool.name);
-            entry["description"] = JSONValue(tool.description);
-            entry["parameters"] = tool.inputSchema();
+            entry["type"] = JSONValue("function");
+            entry["function"] = JSONValue(functionObj);
             result ~= JSONValue(entry);
         }
         return result;

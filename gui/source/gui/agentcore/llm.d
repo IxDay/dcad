@@ -1,5 +1,5 @@
 /**
- * OpenAI-compatible chat-completions client model for `opencode/big-pickle`.
+ * OpenAI-compatible chat-completions client for Big Pickle (`big-pickle`).
  *
  * This module builds requests and normalizes streamed chunks; the actual HTTP
  * transport is kept separate so tests can drive it with SSE fixtures. Wire
@@ -14,7 +14,8 @@ import gui.agentcore.schema : AgentFinishReason, AgentTokenUsage,
                               agentUnsignedField, normalizeFinishReason,
                               parseAgentTokenUsage;
 
-enum bigPickleModel = "opencode/big-pickle";
+/// Wire model ID. The inference endpoint rejects the provider-qualified form.
+enum bigPickleModel = "big-pickle";
 
 struct AgentChatMessage
 {
@@ -23,14 +24,17 @@ struct AgentChatMessage
     /// Tool result messages use tool_call_id.
     string toolCallID;
     JSONValue toolCalls;
+    /// Replayed Big Pickle reasoning, sent as `reasoning_content` upstream.
+    string reasoning;
 
     JSONValue toJSON()
     {
         JSONValue[string] object;
         object["role"] = JSONValue(role);
-        if (content.length) object["content"] = JSONValue(content);
+        object["content"] = JSONValue(content);
         if (toolCallID.length) object["tool_call_id"] = JSONValue(toolCallID);
         if (toolCalls.type != JSONType.null_) object["tool_calls"] = toolCalls;
+        if (reasoning.length) object["reasoning_content"] = JSONValue(reasoning);
         return JSONValue(object);
     }
 }

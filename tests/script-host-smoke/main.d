@@ -25,14 +25,16 @@ import gui.agent : AgentBridge, AgentChatMessage, AgentEvent, AgentEventType,
                    agentHistoryFilePath, appendAgentHistory, bigPickleModel,
                    chatCompletionsURL, decodeAgentLine, decodeAgentEvent,
                    isAgentStreamDone, makeChatRequest, parseChatCompletionChunk,
-                   projectAgentEvent, makeSessionId, readAgentHistory,
+                   projectAgentEvent, makeSessionId, PromptHistory,
+                   promptHistoryEntries, readAgentHistory,
                    writeAgentHistorySnapshot;
 import gui.agentcore.credentials : AgentCredential, AgentCredentials,
                               defaultAgentBaseURL, publicAgentAPIKey;
 import gui.agentcore.patches : AgentChangeRecorder, revertEventData;
-import gui.agentcore.schema : AgentFinishReason, agentBoolField,
-                          finishReasonName, normalizeFinishReason,
-                          parseAgentPromptInput, parseAgentSessionInfo;
+import gui.agentcore.schema : AgentFinishReason, agentBoolField, agentField,
+                          agentStringField, finishReasonName,
+                          normalizeFinishReason, parseAgentPromptInput,
+                          parseAgentSessionInfo;
 import gui.agent_commands : agentCommandArgs, agentCommandHelp,
                             parseAgentCommand;
 import gui.agentcore.sse : AgentSSEEvent, AgentSSEParser;
@@ -439,6 +441,7 @@ int main(string[] args)
         `"usage":{"input":10,"output":2,"cache":{"read":1,"write":0}}}`);
     if (chatCompletionsURL("https://example.test/v1/") !=
             "https://example.test/v1/chat/completions" ||
+        bigPickleModel != "big-pickle" ||
         request.object["model"].str != bigPickleModel ||
         request.object["stream"].type != JSONType.true_ ||
         chunk.deltaText != "Hi" ||
@@ -481,6 +484,16 @@ int main(string[] args)
     immutable toolProject = buildPath(workDir, "tool-project");
     mkdirRecurse(toolProject);
     auto tools = new AgentToolRegistry();
+    auto schemas = tools.toolSchemas();
+    if (schemas.length == 0 ||
+        agentStringField(schemas[0], "type") != "function" ||
+        agentField(schemas[0], "function").object["name"].str.length == 0 ||
+        agentField(agentField(schemas[0], "function"), "parameters").type !=
+            JSONType.object)
+    {
+        stderr.writeln("tool schemas are not OpenAI function definitions");
+        return 1;
+    }
     JSONValue[string] writeInput;
     writeInput["file"] = JSONValue("note.txt");
     writeInput["content"] = JSONValue("alpha beta");
@@ -565,6 +578,61 @@ int main(string[] args)
         readText(buildPath(toolProject, "agent-note.txt")) != "hello embedded")
     {
         stderr.writeln("embedded session runner failed");
+        return 1;
+    }
+
+    // The continuation request must replay one legal assistant message with
+    // tool_calls and a linked tool result, plus OpenAI-style tool definitions.
+    auto continuation = parseJSON(transport.lastRequest.body);
+    auto wireMessages = continuation.object["messages"].array;
+    auto wireTools = continuation.object["tools"].array;
+    bool sawToolCallMessage;
+    bool sawToolResultMessage;
+    foreach (msg; wireMessages)
+    {
+        auto object = msg.object;
+        if ("content" !in object)
+        {
+            stderr.writeln("chat message omitted content");
+            return 1;
+        }
+        auto messageJSON = JSONValue(object);
+        auto role = agentStringField(messageJSON, "role");
+        if (role == "assistant" &&
+            agentField(messageJSON, "tool_calls").type == JSONType.array)
+            sawToolCallMessage = true;
+        if (role == "tool" &&
+            agentStringField(messageJSON, "tool_call_id") == "call_1")
+            sawToolResultMessage = true;
+    }
+    if (!sawToolCallMessage || !sawToolResultMessage ||
+        wireTools.length == 0 ||
+        agentStringField(wireTools[0], "type") != "function" ||
+        agentStringField(agentField(wireTools[0], "function"), "name").length == 0)
+    {
+        stderr.writeln("multi-step chat request is not OpenAI-compatible");
+        return 1;
+    }
+
+    // Provider error bodies reach the transcript instead of a bare HTTP code.
+    auto failedTransport = new AgentMemoryTransport([
+        `{"error":{"message":"Model is unavailable."}}`]);
+    failedTransport.status = 400;
+    auto failedRunner = new AgentSessionRunner(
+        failedTransport, tools, new AgentPermissions(),
+        AgentCredential("test-key", "http://127.0.0.1:1/v1"),
+        toolProject, "ses-failed");
+    AgentEvent[] failedEvents;
+    void collectFailure(AgentEvent event) { failedEvents ~= event; }
+    failedRunner.run("why?", "main.d", &collectFailure, &neverCancel, &approve);
+    bool sawProviderDetail;
+    foreach (event; failedEvents)
+        if (event.name == "session.execution.failed" &&
+            event.error.canFind("Model is unavailable."))
+            sawProviderDetail = true;
+    if (!sawProviderDetail)
+    {
+        stderr.writeln("provider error detail was lost");
         return 1;
     }
 
@@ -800,6 +868,27 @@ int main(string[] args)
         entries[0].timestamp.length == 0)
     {
         stderr.writeln("project history JSONL was not persisted");
+        return 1;
+    }
+
+    auto prompts = promptHistoryEntries(historyProject);
+    if (prompts.length != 1 || prompts[0] != "hello")
+    {
+        stderr.writeln("prompt history did not collect user prompts");
+        return 1;
+    }
+
+    PromptHistory cursor;
+    cursor.setEntries(["one", "two", "three"]);
+    immutable up1 = cursor.previous("draft");
+    immutable up2 = cursor.previous("draft");
+    immutable down1 = cursor.next();
+    immutable down2 = cursor.next();
+    immutable down3 = cursor.next();
+    if (up1 != "three" || up2 != "two" || down1 != "three" ||
+        down2 != "draft" || down3 != "")
+    {
+        stderr.writeln("prompt history navigation failed");
         return 1;
     }
 

@@ -6,6 +6,7 @@
  */
 module gui.agentcore.history;
 
+import std.algorithm.searching : canFind;
 import std.datetime.systime : Clock;
 import std.file : exists, mkdirRecurse, append, remove, rename, write;
 import std.json : JSONType, JSONValue, parseJSON;
@@ -108,4 +109,82 @@ AgentHistoryEntry[] readAgentHistory(string projectRoot)
         }
     }
     return result;
+}
+
+private string entryPrompt(AgentHistoryEntry entry)
+{
+    if (entry.kind == "user" || entry.kind == "prompt" ||
+        entry.kind == "session.prompt")
+        return strip(agentStringField(entry.data, "text"));
+    if (entry.kind == "message" &&
+        agentStringField(entry.data, "role") == "user")
+        return strip(agentStringField(entry.data, "text"));
+    return "";
+}
+
+private void addPrompt(ref string[] prompts, string text)
+{
+    text = strip(text);
+    if (!text.length || canFind(prompts, text)) return;
+    prompts ~= text;
+}
+
+/// User prompts from the project history file, oldest first.
+string[] promptHistoryEntries(string projectRoot)
+{
+    string[] result;
+    foreach (entry; readAgentHistory(projectRoot))
+        addPrompt(result, entryPrompt(entry));
+    return result;
+}
+
+/**
+ * Shell-style cursor over prior prompts. Up saves the current draft and walks
+ * backwards; Down walks forwards and restores the draft past the newest item.
+ */
+struct PromptHistory
+{
+    string[] entries;
+    size_t index;
+    string draft;
+    bool hasDraft;
+
+    void setEntries(string[] prompts)
+    {
+        entries = prompts;
+        reset();
+    }
+
+    void reset()
+    {
+        index = entries.length;
+        draft = null;
+        hasDraft = false;
+    }
+
+    string previous(string current)
+    {
+        if (!entries.length) return current;
+        if (index == entries.length)
+        {
+            draft = current;
+            hasDraft = true;
+            index = entries.length - 1;
+        }
+        else if (index > 0)
+            index--;
+        return entries[index];
+    }
+
+    string next()
+    {
+        if (!entries.length || index == entries.length) return "";
+        if (index + 1 < entries.length)
+        {
+            index++;
+            return entries[index];
+        }
+        index = entries.length;
+        return hasDraft ? draft : "";
+    }
 }

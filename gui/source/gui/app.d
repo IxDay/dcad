@@ -21,7 +21,7 @@ import std.process : environment;
 import core.thread.osthread : Thread;
 import core.time : dur;
 
-import gui.agent : AgentBridge, AgentRole, bigPickleModel,
+import gui.agent : AgentBridge, AgentRole, PromptHistory, bigPickleModel,
                    defaultAgentBaseURL;
 import gui.agent_commands : parseAgentCommand, agentCommandArgs,
                             agentCommandHelp;
@@ -48,6 +48,42 @@ import dcad.shape : Shape;
 private Viewport g_menuViewport;
 private void delegate() g_newProjectAction;
 private bool g_projectLoading;
+
+private struct AgentPromptHistoryContext
+{
+    PromptHistory* history;
+}
+
+private AgentPromptHistoryContext g_agentPromptHistoryContext;
+
+/// ImGui InputText history callback. Runs synchronously inside the prompt
+/// widget, so it only touches the per-frame context passed by dcad.
+extern(C) int dcad_agent_prompt_history(int key, char* buf, int bufSize,
+                                        void* userData)
+{
+    try
+    {
+        auto context = cast(AgentPromptHistoryContext*) userData;
+        if (context is null || context.history is null || buf is null ||
+            bufSize <= 0)
+            return 0;
+
+        string replacement;
+        if (key == keyUpArrow)
+            replacement = context.history.previous(fromStringz(buf).idup);
+        else if (key == keyDownArrow)
+            replacement = context.history.next();
+        else
+            return 0;
+
+        if (replacement.length >= cast(size_t) bufSize) return 0;
+        buf[0 .. replacement.length] = replacement[];
+        buf[replacement.length] = '\0';
+        return 1;
+    }
+    catch (Throwable)
+        return 0;
+}
 
 extern(C) void dcad_shader_menu_callback(int mode)
 {
@@ -525,6 +561,11 @@ void main(string[] args)
     enum size_t agentPromptCapacity = 8192;
     char[agentPromptCapacity] agentPrompt;
     agentPrompt[] = '\0';
+
+    PromptHistory agentPromptHistory;
+    agentPromptHistory.setEntries(agent.promptHistory());
+    g_agentPromptHistoryContext.history = &agentPromptHistory;
+    scope(exit) g_agentPromptHistoryContext.history = null;
 
     bool showAgentDiff;
     bool agentPromptFocus;
@@ -1131,7 +1172,10 @@ void main(string[] args)
                 suppressRun = true;
 
                 if ((activeTab == 1 && previousTab != 1) || interruptedThisFrame)
+                {
                     agentPromptFocus = true;
+                    agentPromptHistory.setEntries(agent.promptHistory());
+                }
 
                 float cursorX, cursorY;
                 dcad_gui_get_cursor_screen_pos(&cursorX, &cursorY);
@@ -1194,13 +1238,16 @@ void main(string[] args)
                     dcad_gui_set_keyboard_focus_here();
                     agentPromptFocus = false;
                 }
-                bool submit = dcad_gui_input_text_multiline_plain(
+                bool submit = dcad_gui_input_text_multiline_plain_history(
                     "##agent-prompt", agentPrompt.ptr,
                     cast(int) agentPrompt.length, ww - px(24), px(64),
                     inputTextFlagsEnterReturnsTrue |
                     inputTextFlagsCtrlEnterForNewLine |
                     inputTextFlagsNoHorizontalScroll |
-                    inputTextFlagsWordWrap) != 0;
+                    inputTextFlagsWordWrap |
+                    inputTextFlagsCallbackHistory,
+                    &dcad_agent_prompt_history,
+                    &g_agentPromptHistoryContext) != 0;
                 if (dcad_gui_is_item_active() != 0 &&
                     dcad_gui_key_chord_pressed(keyEnter) != 0)
                     submit = true;
@@ -1219,6 +1266,7 @@ void main(string[] args)
                              agent.send(text, currentFile))
                     {
                         agentPrompt[] = '\0';
+                        agentPromptHistory.setEntries(agent.promptHistory());
                         status = "Big Pickle prompt sent";
                     }
                 }

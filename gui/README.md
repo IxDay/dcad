@@ -76,8 +76,9 @@ canonical V2 events, project tools, permissions, diffs and JSONL history all run
 in D. Streaming HTTPS uses WinHTTP on Windows, NSURLSession on macOS and libcurl
 on Linux, always on a worker thread; the UI never blocks on a model call. The
 agent sees only the open project, and the active `.d` file is attached to each
-prompt. The pane is keyboard-first: Enter submits a prompt, Esc interrupts a
-running turn from any tab, and Cmd/Ctrl+Enter inserts a newline. Type
+prompt. The pane is keyboard-first: Enter submits a prompt, Up/Down cycle the
+project's prompt history, Esc interrupts a running turn from any tab, and
+Cmd/Ctrl+Enter inserts a newline. Type
 `/commands` for every action, including `/stop`, `/diff`, `/keep`, `/undo`,
 `/model`, `/auth` and `/status`. Model edits are staged through those slash
 commands, which refresh the open editor after a change is applied or restored.
@@ -88,7 +89,7 @@ an empty `history.jsonl`, and `patches/` for reversible model edits.
 The config's `name` is optional and defaults to the directory name. API
 credentials are dcad-owned and stay in that project config; `/auth` preserves
 the project metadata, and the installed OpenCode auth store is not read. Free
-`opencode/big-pickle` needs no account: like OpenCode, dcad sends
+`big-pickle` (Big Pickle) needs no account: like OpenCode, dcad sends
 the public key `public` when no key is configured, with free usage rate-limited
 per network. `DCAD_AGENT_API_KEY`, `DCAD_AGENT_BASE_URL` and
 `DCAD_AGENT_CONFIG_DIR` override the persisted values for automation.
@@ -105,8 +106,9 @@ working with compiler diagnostics and reports that state in the status line.
 |---|---|
 | Code / Agent tabs | Click the fixed tabs at the top of the editor pane |
 | Run script | Cmd/Ctrl+Enter, or the Run icon (Code tab) |
-| Send agent prompt | Enter in the Agent prompt, or Send; Cmd/Ctrl+Enter adds a newline |
-| Stop agent turn | Stop (Agent tab) |
+| Send agent prompt | Enter in the Agent prompt; Cmd/Ctrl+Enter adds a newline |
+| Cycle agent prompt history | Up/Down in the Agent prompt |
+| Stop agent turn | Esc, or `/stop` in the Agent prompt |
 | Review or revert agent edit | Diff, Keep and Undo (Agent tab) |
 | D completion | Cmd/Ctrl+Space in the Code tab (requires `serve-d`) |
 | Orbit | Left-drag in the viewport |

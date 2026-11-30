@@ -7,7 +7,8 @@
  */
 module gui.agentcore.runner;
 
-import std.algorithm : sort;
+import std.algorithm : min, sort;
+import std.format : format;
 import std.json : JSONType, JSONValue, parseJSON;
 import std.string : strip;
 
@@ -101,6 +102,8 @@ final class AgentSessionRunner
             PendingToolCall[int] pendingCalls;
             size_t ordinal;
             string accumulated;
+            string accumulatedReasoning;
+            string errorBody;
 
             void consumeData(string data)
             {
@@ -122,6 +125,7 @@ final class AgentSessionRunner
                     dataObj["assistantMessageID"] = JSONValue(assistantID);
                     dataObj["delta"] = JSONValue(chunk.reasoningText);
                     emit(event("session.reasoning.delta", JSONValue(dataObj)));
+                    accumulatedReasoning ~= chunk.reasoningText;
                 }
 
                 foreach (call; chunk.toolCalls)
@@ -129,8 +133,10 @@ final class AgentSessionRunner
                     auto stored = call.index in pendingCalls;
                     if (stored is null)
                     {
+                        immutable callID = call.id.length
+                            ? call.id : format("call_%d_%d", step, call.index);
                         pendingCalls[call.index] = PendingToolCall(
-                            call.id, call.name, call.arguments);
+                            callID, call.name, call.arguments);
                     }
                     else
                     {
@@ -146,6 +152,11 @@ final class AgentSessionRunner
 
             void consumeChunk(const(char)[] bytes)
             {
+                if (errorBody.length < 4096)
+                {
+                    immutable available = 4096 - errorBody.length;
+                    errorBody ~= bytes[0 .. min(bytes.length, available)].idup;
+                }
                 parser.push(bytes);
                 AgentSSEEvent parsed;
                 while (parser.pop(parsed))
@@ -157,15 +168,31 @@ final class AgentSessionRunner
 
             if (!result.ok)
             {
+                auto detail = result.error.length
+                    ? result.error : "model request failed";
+                immutable responseBody = strip(errorBody);
+                if (responseBody.length)
+                {
+                    immutable limit = min(responseBody.length, 1024);
+                    detail ~= ": " ~ responseBody[0 .. limit];
+                }
                 JSONValue[string] dataObj = baseDataObject();
-                dataObj["error"] = JSONValue(result.error.length
-                    ? result.error : "model request failed");
+                dataObj["error"] = JSONValue(detail);
                 emit(event("session.execution.failed", JSONValue(dataObj)));
                 return;
             }
 
             emit(event("session.step.ended", baseData()));
-            messages ~= AgentChatMessage("assistant", accumulated);
+
+            JSONValue encodedCalls = JSONValue.emptyArray;
+            if (finish == AgentFinishReason.toolCalls && pendingCalls.length)
+                encodedCalls = JSONValue(encodeToolCalls(pendingCalls));
+            if (accumulated.length || accumulatedReasoning.length ||
+                encodedCalls.array.length)
+            {
+                messages ~= AgentChatMessage("assistant", accumulated, "",
+                                             encodedCalls, accumulatedReasoning);
+            }
 
             if (finish == AgentFinishReason.toolCalls && pendingCalls.length)
             {
@@ -251,6 +278,28 @@ final class AgentSessionRunner
             emit(event("session.revert.staged", revertEventData(staged)));
     }
 
+    private JSONValue[] encodeToolCalls(PendingToolCall[int] calls)
+    {
+        auto indexes = calls.keys;
+        sort(indexes);
+        JSONValue[] result;
+        foreach (index; indexes)
+        {
+            auto call = calls[index];
+            JSONValue[string] functionObj;
+            functionObj["name"] = JSONValue(call.name);
+            functionObj["arguments"] = JSONValue(call.arguments.length
+                ? call.arguments : "{}");
+
+            JSONValue[string] encoded;
+            encoded["id"] = JSONValue(call.id);
+            encoded["type"] = JSONValue("function");
+            encoded["function"] = JSONValue(functionObj);
+            result ~= JSONValue(encoded);
+        }
+        return result;
+    }
+
     private void executeCalls(ref PendingToolCall[int] calls,
                               ref AgentChatMessage[] messages,
                               scope void delegate(AgentEvent) emit,
@@ -330,16 +379,8 @@ final class AgentSessionRunner
                 emit(event("session.tool.success", JSONValue(finished)));
             }
 
-            JSONValue[string] functionObj;
-            functionObj["name"] = JSONValue(call.name);
-            functionObj["arguments"] = JSONValue(call.arguments.length
-                ? call.arguments : "{}");
-            JSONValue[string] toolCall;
-            toolCall["id"] = JSONValue(call.id);
-            toolCall["type"] = JSONValue("function");
-            toolCall["function"] = JSONValue(functionObj);
-            messages ~= AgentChatMessage("assistant", "", "",
-                                         JSONValue([JSONValue(toolCall)]));
+            // The assistant message carrying all tool calls was appended once
+            // when the stream ended; only the tool results follow here.
             messages ~= AgentChatMessage("tool", toolResultText(result), call.id);
         }
     }

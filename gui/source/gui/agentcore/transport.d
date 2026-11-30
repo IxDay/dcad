@@ -68,11 +68,20 @@ final class AgentMemoryTransport : AgentTransport
         ++calls;
 
         if (error.length) return AgentHTTPResult(0, error);
-        if (status < 200 || status >= 300)
-            return AgentHTTPResult(status, "HTTP " ~ status.to!string);
 
         auto index = calls - 1;
         auto response = index < responses.length ? responses[index] : "";
+        if (status < 200 || status >= 300)
+        {
+            // Native transports stream error bodies too, so the runner can
+            // surface provider details instead of only "HTTP 400".
+            foreach (chunk; response.chunksOf(7))
+            {
+                if (cancelled()) return AgentHTTPResult(0, "cancelled");
+                onChunk(chunk);
+            }
+            return AgentHTTPResult(status, "HTTP " ~ status.to!string);
+        }
         foreach (chunk; response.chunksOf(7))
         {
             if (cancelled()) return AgentHTTPResult(0, "cancelled");

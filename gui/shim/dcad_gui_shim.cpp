@@ -791,6 +791,53 @@ extern "C" int dcad_gui_input_text_multiline_plain(const char* label, char* buf,
     return edited ? 1 : 0;
 }
 
+typedef int (*dcad_history_callback)(int key, char* buf, int bufSize,
+                                     void* userData);
+static dcad_history_callback g_dcad_history_callback = nullptr;
+static void* g_dcad_history_user_data = nullptr;
+
+static int dcad_history_trampoline(ImGuiInputTextCallbackData* data)
+{
+    if (g_dcad_history_callback == nullptr ||
+        (data->EventFlag & ImGuiInputTextFlags_CallbackHistory) == 0)
+        return 0;
+    if (g_dcad_history_callback(data->EventKey, data->Buf, data->BufSize,
+                                g_dcad_history_user_data) == 0)
+        return 0;
+    data->BufDirty = true;
+    data->CursorPos = static_cast<int>(std::strlen(data->Buf));
+    data->SelectionStart = data->CursorPos;
+    data->SelectionEnd = data->CursorPos;
+    return 0;
+}
+
+extern "C" int dcad_gui_input_text_multiline_plain_history(
+    const char* label, char* buf, int bufSize, float w, float h, int flags,
+    dcad_history_callback callback, void* userData)
+{
+    if (callback == nullptr)
+        return dcad_gui_input_text_multiline_plain(label, buf, bufSize, w, h,
+                                                   flags);
+    g_dcad_history_callback = callback;
+    g_dcad_history_user_data = userData;
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                        ImVec2(4.0f * g_uiScale, 4.0f * g_uiScale));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    bool edited = ImGui::InputTextMultiline(
+        label, buf, static_cast<size_t>(bufSize), ImVec2(w, h),
+        static_cast<ImGuiInputTextFlags>(flags |
+                                         ImGuiInputTextFlags_CallbackHistory),
+        dcad_history_trampoline, nullptr);
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(2);
+    g_dcad_history_callback = nullptr;
+    g_dcad_history_user_data = nullptr;
+    return edited ? 1 : 0;
+}
+
 extern "C" int dcad_gui_input_text(const char* label, char* buf, int bufSize,
                                    float w, int flags)
 {
