@@ -7,7 +7,7 @@
  */
 module gui.agentcore.runner;
 
-import std.algorithm : min, sort;
+import std.algorithm : canFind, min, sort;
 import std.format : format;
 import std.json : JSONType, JSONValue, parseJSON;
 import std.string : strip;
@@ -181,6 +181,15 @@ final class AgentSessionRunner
                 {
                     immutable limit = min(responseBody.length, 1024);
                     detail ~= ": " ~ responseBody[0 .. limit];
+                    // The free tier is a shared, time-windowed quota. The
+                    // official client reports the same limit once it is spent,
+                    // so say what the user can actually do about it.
+                    if (responseBody.canFind("FreeUsageLimitError") ||
+                        responseBody.canFind("Free usage limit"))
+                        detail ~= "\n\nThe free tier is shared with the " ~
+                            "official OpenCode client and is currently " ~
+                            "exhausted. Wait for the window to reset, or " ~
+                            "use /auth <key> [url] with your own provider.";
                 }
                 JSONValue[string] dataObj = baseDataObject();
                 dataObj["error"] = JSONValue(detail);

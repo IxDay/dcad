@@ -689,6 +689,29 @@ int main(string[] args)
         return 1;
     }
 
+    // A spent free-tier window explains itself instead of surfacing a bare 429.
+    auto limitedTransport = new AgentMemoryTransport([
+        `{"type":"error","error":{"type":"FreeUsageLimitError",` ~
+        `"message":"Free usage limit reached."}}`]);
+    limitedTransport.status = 429;
+    auto limitedRunner = new AgentSessionRunner(
+        limitedTransport, tools, new AgentPermissions(),
+        AgentCredential("test-key", "http://127.0.0.1:1/v1"),
+        toolProject, "ses-limited");
+    AgentEvent[] limitedEvents;
+    void collectLimited(AgentEvent event) { limitedEvents ~= event; }
+    limitedRunner.run("why?", "main.d", &collectLimited, &neverCancel, &approve);
+    bool sawQuotaHint;
+    foreach (event; limitedEvents)
+        if (event.name == "session.execution.failed" &&
+            event.error.canFind("shared with the official OpenCode client"))
+            sawQuotaHint = true;
+    if (!sawQuotaHint)
+    {
+        stderr.writeln("free-tier quota hint was lost");
+        return 1;
+    }
+
     // The `subagent` tool runs a bounded child session and returns its answer.
     auto childAnswer = ssePayload(
         `{"id":"child","model":"opencode/big-pickle","choices":[{"index":0,` ~
