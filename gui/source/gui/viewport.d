@@ -113,6 +113,17 @@ VS";
 /// highlight tint; only the base colour / lighting term differs.
 enum ShaderMode { vscodeYellow, wood }
 
+/// A projected world-axis label. Coordinates are normalized to the viewport
+/// image (0..1, origin top-left), so the UI can place it without knowing the
+/// framebuffer pixel size.
+struct AxisLabel
+{
+    float nx;
+    float ny;
+    string text;
+    float[3] color;
+}
+
 private enum fragmentShaderSrc = q"FS
 #version 120
 varying vec3 vNormal;
@@ -205,6 +216,10 @@ private:
     int linePosLoc;
     int lineColorLoc;
     int guideVertexCount;
+    // Six axis tips in world space: +X,-X,+Y,-Y,+Z,-Z. They are filled when
+    // the guide geometry is rebuilt for a framed mesh.
+    float[3][6] axisTips;
+    bool axisTipsValid;
     bool showAxes = true;
     bool showGrid = true;
     bool wireframe;
@@ -338,6 +353,7 @@ public:
         partMeshes = null;
         partOffsets = null;
         highlightPart = -1;
+        axisTipsValid = false;
         mesh = MeshGpu.init;
     }
 
@@ -414,6 +430,15 @@ private:
         addLine(v, [cx, cy, z], [cx, cy, z + len], [0.16f, 0.40f, 0.82f]);
         addLine(v, [cx, cy, z], [cx - len, cy, z], [0.92f, 0.62f, 0.62f]);
         addLine(v, [cx, cy, z], [cx, cy - len, z], [0.62f, 0.82f, 0.65f]);
+        addLine(v, [cx, cy, z], [cx, cy, z - len], [0.62f, 0.72f, 0.92f]);
+
+        axisTips[0] = [cx + len, cy, z];
+        axisTips[1] = [cx - len, cy, z];
+        axisTips[2] = [cx, cy + len, z];
+        axisTips[3] = [cx, cy - len, z];
+        axisTips[4] = [cx, cy, z + len];
+        axisTips[5] = [cx, cy, z - len];
+        axisTipsValid = true;
 
         glBindBuffer(GL_ARRAY_BUFFER, guideVbo);
         glBufferData(GL_ARRAY_BUFFER, v.length * float.sizeof,
@@ -498,6 +523,49 @@ public:
     bool wireframeEnabled() const { return wireframe; }
     void setOrthographic(bool v) { orthographic = v; }
     bool orthographicEnabled() const { return orthographic; }
+
+    /// World-axis labels projected into the current view. The UI draws these
+    /// over the rendered image so +X/+Y/+Z and their negative directions are
+    /// explicit without baking text into the OpenGL scene.
+    AxisLabel[] axisLabels()
+    {
+        AxisLabel[] result;
+        if (!showAxes || !hasMesh() || !axisTipsValid ||
+            width <= 0 || height <= 0)
+            return result;
+
+        immutable aspect = cast(float) width / height;
+        immutable far_ = max(distance * 10, 1000f);
+        Mat4 proj;
+        if (orthographic)
+        {
+            immutable halfH = distance * tan(0.8f / 2);
+            proj = ortho(halfH * aspect, halfH, 0.1f, far_);
+        }
+        else
+            proj = perspective(0.8f, aspect, 0.1f, far_);
+        const cp = cos(pitch);
+        float[3] eye = [
+            target[0] + distance * cp * cos(yaw),
+            target[1] + distance * cp * sin(yaw),
+            target[2] + distance * sin(pitch)
+        ];
+        auto view = lookAt(eye, target, [0f, 0f, 1f]);
+
+        immutable string[6] texts = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"];
+        immutable float[3][6] colors = [
+            [0.80f, 0.18f, 0.18f], [0.92f, 0.62f, 0.62f],
+            [0.12f, 0.55f, 0.20f], [0.62f, 0.82f, 0.65f],
+            [0.16f, 0.40f, 0.82f], [0.62f, 0.72f, 0.92f]
+        ];
+        foreach (i; 0 .. 6)
+        {
+            float nx, ny;
+            if (projectAxis(axisTips[i], proj, view, nx, ny))
+                result ~= AxisLabel(nx, ny, texts[i], colors[i]);
+        }
+        return result;
+    }
 
     /// Index of the assembly part highlighted from the parts list (-1 = none).
     void setHighlightPart(int i) { highlightPart = i; }
@@ -593,6 +661,23 @@ public:
 
 private:
     static float max(float a, float b) { return a > b ? a : b; }
+
+    bool projectAxis(float[3] p, ref Mat4 proj, ref Mat4 view,
+                     ref float nx, ref float ny) const
+    {
+        auto vp = multiply(proj, view);
+        immutable x = vp[0] * p[0] + vp[4] * p[1] + vp[8] * p[2] + vp[12];
+        immutable y = vp[1] * p[0] + vp[5] * p[1] + vp[9] * p[2] + vp[13];
+        immutable w = vp[3] * p[0] + vp[7] * p[1] + vp[11] * p[2] + vp[15];
+        if (w <= 1e-5f) return false;
+        immutable ndcX = x / w;
+        immutable ndcY = y / w;
+        if (ndcX < -1.1f || ndcX > 1.1f || ndcY < -1.1f || ndcY > 1.1f)
+            return false;
+        nx = ndcX * 0.5f + 0.5f;
+        ny = 1.0f - (ndcY * 0.5f + 0.5f);
+        return true;
+    }
 
     void drawGuides(ref Mat4 proj, ref Mat4 view)
     {

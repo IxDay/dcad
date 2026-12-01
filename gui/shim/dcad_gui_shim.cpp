@@ -557,6 +557,18 @@ extern "C" void dcad_gui_text_colored(const char* text, float r, float g, float 
 {
     ImGui::TextColored(ImVec4(r, g, b, a), "%s", text);
 }
+extern "C" void dcad_gui_overlay_text(float x, float y, const char* text,
+                                       float r, float g, float b, float a)
+{
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const ImVec2 pos(x, y);
+    const ImVec2 size = ImGui::CalcTextSize(text);
+    draw->AddRectFilled(ImVec2(pos.x - 2.0f, pos.y - 1.0f),
+                        ImVec2(pos.x + size.x + 2.0f, pos.y + size.y + 1.0f),
+                        ImGui::GetColorU32(ImVec4(0.98f, 0.98f, 0.98f, 0.78f)),
+                        2.0f);
+    draw->AddText(pos, ImGui::GetColorU32(ImVec4(r, g, b, a)), text);
+}
 extern "C" int dcad_gui_button(const char* label)
 {
     // Base16 Light button.foreground is #181818 on the blue button background.
@@ -796,16 +808,30 @@ typedef int (*dcad_history_callback)(int key, char* buf, int bufSize,
 static dcad_history_callback g_dcad_history_callback = nullptr;
 static void* g_dcad_history_user_data = nullptr;
 
+// Multiline InputText cannot use ImGuiInputTextFlags_CallbackHistory (Dear
+// ImGui asserts), so history navigation is driven from CallbackAlways. The
+// callback runs before the edited text is committed, which lets it replace the
+// buffer even while the widget owns the active text state.
 static int dcad_history_trampoline(ImGuiInputTextCallbackData* data)
 {
-    if (g_dcad_history_callback == nullptr ||
-        (data->EventFlag & ImGuiInputTextFlags_CallbackHistory) == 0)
+    if (g_dcad_history_callback == nullptr)
         return 0;
-    if (g_dcad_history_callback(data->EventKey, data->Buf, data->BufSize,
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.KeyCtrl || io.KeyAlt || io.KeySuper || io.KeyShift)
+        return 0;
+    int key = 0;
+    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, false))
+        key = ImGuiKey_UpArrow;
+    else if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, false))
+        key = ImGuiKey_DownArrow;
+    if (key == 0)
+        return 0;
+    if (g_dcad_history_callback(key, data->Buf, data->BufSize,
                                 g_dcad_history_user_data) == 0)
         return 0;
     data->BufDirty = true;
-    data->CursorPos = static_cast<int>(std::strlen(data->Buf));
+    data->BufTextLen = static_cast<int>(std::strlen(data->Buf));
+    data->CursorPos = data->BufTextLen;
     data->SelectionStart = data->CursorPos;
     data->SelectionEnd = data->CursorPos;
     return 0;
@@ -829,7 +855,7 @@ extern "C" int dcad_gui_input_text_multiline_plain_history(
     bool edited = ImGui::InputTextMultiline(
         label, buf, static_cast<size_t>(bufSize), ImVec2(w, h),
         static_cast<ImGuiInputTextFlags>(flags |
-                                         ImGuiInputTextFlags_CallbackHistory),
+                                         ImGuiInputTextFlags_CallbackAlways),
         dcad_history_trampoline, nullptr);
     ImGui::PopStyleColor(3);
     ImGui::PopStyleVar(2);

@@ -52,13 +52,13 @@ private bool g_projectLoading;
 private struct AgentPromptHistoryContext
 {
     PromptHistory* history;
-    bool handled;
 }
 
 private AgentPromptHistoryContext g_agentPromptHistoryContext;
 
-/// ImGui InputText history callback. Runs synchronously inside the prompt
-/// widget, so it only touches the per-frame context passed by dcad.
+/// History callback invoked from the multiline prompt's CallbackAlways hook.
+/// It runs while ImGui owns the active text state, so replacing the buffer here
+/// is the only way to update a focused multiline InputText.
 extern(C) int dcad_agent_prompt_history(int key, char* buf, int bufSize,
                                         void* userData)
 {
@@ -77,10 +77,11 @@ extern(C) int dcad_agent_prompt_history(int key, char* buf, int bufSize,
         else
             return 0;
 
-        if (replacement.length >= cast(size_t) bufSize) return 0;
+        if (!replacement.length ||
+            replacement.length >= cast(size_t) bufSize)
+            return 0;
         buf[0 .. replacement.length] = replacement[];
         buf[replacement.length] = '\0';
-        context.handled = true;
         return 1;
     }
     catch (Throwable)
@@ -569,15 +570,6 @@ void main(string[] args)
     g_agentPromptHistoryContext.history = &agentPromptHistory;
     scope(exit) g_agentPromptHistoryContext.history = null;
     bool agentPromptFocus;
-
-    void setAgentPrompt(string text)
-    {
-        immutable count = text.length < agentPrompt.length - 1
-            ? text.length : agentPrompt.length - 1;
-        agentPrompt[0 .. count] = text[0 .. count];
-        agentPrompt[count] = '\0';
-        agentPromptFocus = true;
-    }
 
     bool showAgentDiff;
 
@@ -1287,34 +1279,15 @@ void main(string[] args)
                     dcad_gui_set_keyboard_focus_here();
                     agentPromptFocus = false;
                 }
-                g_agentPromptHistoryContext.handled = false;
                 bool submit = dcad_gui_input_text_multiline_plain_history(
                     "##agent-prompt", agentPrompt.ptr,
                     cast(int) agentPrompt.length, ww - px(24), px(64),
                     inputTextFlagsEnterReturnsTrue |
                     inputTextFlagsCtrlEnterForNewLine |
                     inputTextFlagsNoHorizontalScroll |
-                    inputTextFlagsWordWrap |
-                    inputTextFlagsCallbackHistory,
+                    inputTextFlagsWordWrap,
                     &dcad_agent_prompt_history,
                     &g_agentPromptHistoryContext) != 0;
-
-                // The InputText callback is the primary path; this fallback
-                // keeps history navigation working on ImGui backends that
-                // route Up/Down before invoking the callback.
-                if (dcad_gui_is_item_active() != 0 &&
-                    !g_agentPromptHistoryContext.handled)
-                {
-                    string replacement;
-                    if (dcad_gui_key_chord_pressed(keyUpArrow) != 0)
-                        replacement = agentPromptHistory.previous(
-                            fromStringz(agentPrompt.ptr).idup);
-                    else if (dcad_gui_key_chord_pressed(keyDownArrow) != 0)
-                        replacement = agentPromptHistory.next();
-                    if (replacement.length &&
-                        replacement != fromStringz(agentPrompt.ptr))
-                        setAgentPrompt(replacement);
-                }
 
                 if (dcad_gui_is_item_active() != 0 &&
                     dcad_gui_key_chord_pressed(keyEnter) != 0)
@@ -1517,6 +1490,19 @@ void main(string[] args)
             immutable ph = cast(int)(imgH * 2);
             viewport.render(pw, ph);
             dcad_gui_image(viewport.textureID(), imgW, imgH);
+
+            // Axis names stay in screen space so they remain readable while
+            // the model rotates. The LLM receives the same convention below.
+            float ix0, iy0, ix1, iy1;
+            dcad_gui_get_item_rect(&ix0, &iy0, &ix1, &iy1);
+            foreach (label; viewport.axisLabels())
+            {
+                immutable lx = ix0 + label.nx * (ix1 - ix0) + px(4);
+                immutable ly = iy0 + label.ny * (iy1 - iy0) - px(6);
+                dcad_gui_overlay_text(lx, ly, label.text.toStringz,
+                                      label.color[0], label.color[1],
+                                      label.color[2], 1);
+            }
 
             // Parts list: a transparent overlay on the render, with no pane,
             // border or background. Hovering a row highlights that part.

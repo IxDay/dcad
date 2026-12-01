@@ -39,7 +39,11 @@ renders it in your VS Code **Base16 Default Light** palette (`#f8f8f8` editor, `
 `#383838` text, `#7cafc2` accents). The code editor uses D-aware syntax colours
 from the same theme, with D keywords and `@attribute` highlighting. The 3D
 preview uses an OpenSCAD-style renderer: near-white background, soft directional
-shading, and the classic RGB axis cross and ground grid. Select the surface
+shading, and the classic RGB axis cross and ground grid. Axis tips are labelled
+`+X`/`-X`, `+Y`/`-Y` and `+Z`/`-Z`; the CAD convention is +X right, +Y back
+(depth) and +Z up, with millimetre units. The embedded agent receives the same
+convention so its geometry descriptions use those names and directions. Select
+the surface
 shader from **View > Shader** in the native menu bar: **Default** uses the VS
 Code Base16 yellow (`#f7ca88`), and **Wood** reproduces the baked Lambert look
 of the joinery project's GLBs. GLFW has no menu API, so each platform supplies

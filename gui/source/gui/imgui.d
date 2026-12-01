@@ -45,7 +45,6 @@ enum int inputTextFlagsReadOnly = 1 << 9;
 enum int inputTextFlagsPassword = 1 << 10;
 enum int inputTextFlagsNoHorizontalScroll = 1 << 15;
 enum int inputTextFlagsElideLeft = 1 << 17;
-enum int inputTextFlagsCallbackHistory = 1 << 19;
 enum int inputTextFlagsWordWrap = 1 << 24;
 
 // ImGuiKey values (1.93): named keys start at 512.
@@ -119,6 +118,8 @@ extern(C) nothrow @nogc
     void dcad_gui_text(const(char)* text);
     void dcad_gui_text_wrapped(const(char)* text);
     void dcad_gui_text_colored(const(char)* text, float r, float g, float b, float a);
+    void dcad_gui_overlay_text(float x, float y, const(char)* text,
+                               float r, float g, float b, float a);
     int  dcad_gui_button(const(char)* label);
     void dcad_gui_set_item_tooltip(const(char)* text);
     void dcad_gui_same_line();

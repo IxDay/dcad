@@ -70,7 +70,11 @@ final class AgentSessionRunner
         AgentChatMessage[] messages;
         messages ~= AgentChatMessage("system",
             "You are dcad's embedded coding agent. Work only inside the open "
-            ~ "project. Prefer exact edits and explain changes briefly.");
+            ~ "project. Prefer exact edits and explain changes briefly. "
+            ~ "Coordinate system: +X right, +Y back (depth), +Z up; units are "
+            ~ "millimetres. The viewport labels the axes +X/-X, +Y/-Y and "
+            ~ "+Z/-Z, so use those names and directions when describing "
+            ~ "geometry.");
         messages ~= AgentChatMessage("user",
             "Project root: " ~ projectRoot ~ "\nActive file: "
             ~ (activeFile.length ? activeFile : "(none)") ~ "\n\n" ~ strip(prompt));

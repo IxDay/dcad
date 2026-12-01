@@ -606,6 +606,7 @@ int main(string[] args)
     auto wireTools = continuation.object["tools"].array;
     bool sawToolCallMessage;
     bool sawToolResultMessage;
+    bool sawAxisConvention;
     foreach (msg; wireMessages)
     {
         auto object = msg.object;
@@ -622,8 +623,12 @@ int main(string[] args)
         if (role == "tool" &&
             agentStringField(messageJSON, "tool_call_id") == "call_1")
             sawToolResultMessage = true;
+        if (role == "system" &&
+            canFind(agentStringField(messageJSON, "content"), "+Z up") &&
+            canFind(agentStringField(messageJSON, "content"), "+X right"))
+            sawAxisConvention = true;
     }
-    if (!sawToolCallMessage || !sawToolResultMessage ||
+    if (!sawToolCallMessage || !sawToolResultMessage || !sawAxisConvention ||
         agentStringField(continuation, "model") !=
             "deepseek-v4.1-flash-free" ||
         wireTools.length == 0 ||
