@@ -22,9 +22,10 @@ import core.thread.osthread : Thread;
 import core.time : dur;
 
 import gui.agent : AgentBridge, AgentRole, PromptHistory, agentModelName,
-                   defaultAgentBaseURL, freeAgentModelHelp, isFreeAgentModel;
+                   defaultAgentBaseURL, freeAgentModelHelp, freeAgentModelIndex,
+                   freeAgentModels, isFreeAgentModel;
 import gui.agent_commands : parseAgentCommand, agentCommandArgs,
-                            agentCommandHelp;
+                            agentCommandHelp, agentModelPickerMove;
 import gui.agentcore.native_transport : AgentNativeTransport;
 import gui.platform : processId, nativeHandles, resourceRoot;
 import gui.project : Project, ProjectChoice, askProjectChoice,
@@ -571,6 +572,12 @@ void main(string[] args)
     scope(exit) g_agentPromptHistoryContext.history = null;
     bool agentPromptFocus;
 
+    // /models picker: -1 closed, otherwise the highlighted catalog row. While
+    // it is open the prompt input is hidden so Up/Down drive the list, not the
+    // prompt history.
+    int agentModelPicker = -1;
+    bool agentModelPickerApply;
+
     bool showAgentDiff;
 
     int currentTab;
@@ -607,6 +614,18 @@ void main(string[] args)
             return false;
         }
         agent.saveModel(id);
+        // Read the saved value back: an exported DCAD_AGENT_MODEL wins over the
+        // project selection, and silently ignoring /models would look like the
+        // request came from the old model.
+        auto applied = agent.credential();
+        if (applied.model != id)
+        {
+            agent.note("Saved " ~ id ~ " but the active model is still " ~
+                       applied.model ~
+                       "\nDCAD_AGENT_MODEL overrides the project selection; " ~
+                       "unset it to use " ~ id ~ ".");
+            return false;
+        }
         agent.note("Model set to " ~ id ~ " (" ~ agentModelName(id) ~ ")" ~
                    "\nThe next prompt uses this model.");
         return true;
@@ -653,10 +672,9 @@ void main(string[] args)
                     setAgentModel(parts[0]);
                     break;
                 }
-                auto cred = agent.credential();
-                agent.note("Free models (current: " ~ cred.model ~ ")\n" ~
-                           freeAgentModelHelp(cred.model) ~
-                           "\nUse /models <id> to switch.");
+                // Open the keyboard picker instead of printing ten ids to type.
+                agentModelPicker = freeAgentModelIndex(agent.credential().model);
+                agentModelPickerApply = false;
                 break;
             }
             case "model":
@@ -1220,7 +1238,9 @@ void main(string[] args)
 
                 float cursorX, cursorY;
                 dcad_gui_get_cursor_screen_pos(&cursorX, &cursorY);
-                immutable logReserve = px(104);
+                // One config read per frame drives the picker marker and hint.
+                immutable agentModelID = agent.credential().model;
+                immutable logReserve = agentModelPicker >= 0 ? px(240) : px(104);
                 immutable logRoom = (wy + wh - px(8)) - cursorY - logReserve;
                 if (dcad_gui_begin_child("##agent-log", 0,
                                          logRoom > px(80) ? logRoom : px(80),
@@ -1274,49 +1294,112 @@ void main(string[] args)
                 }
 
                 dcad_gui_spacing();
-                if (agentPromptFocus)
+                if (agentModelPicker >= 0)
                 {
-                    dcad_gui_set_keyboard_focus_here();
-                    agentPromptFocus = false;
-                }
-                bool submit = dcad_gui_input_text_multiline_plain_history(
-                    "##agent-prompt", agentPrompt.ptr,
-                    cast(int) agentPrompt.length, ww - px(24), px(64),
-                    inputTextFlagsEnterReturnsTrue |
-                    inputTextFlagsCtrlEnterForNewLine |
-                    inputTextFlagsNoHorizontalScroll |
-                    inputTextFlagsWordWrap,
-                    &dcad_agent_prompt_history,
-                    &g_agentPromptHistoryContext) != 0;
+                    // Keyboard picker for /models: Up/Down move the highlight,
+                    // Enter applies, Esc cancels. The prompt input is hidden so
+                    // its history callback cannot swallow the arrow keys.
+                    immutable rows = cast(int) freeAgentModels.length;
+                    if (agentModelPicker >= rows) agentModelPicker = rows - 1;
 
-                if (dcad_gui_is_item_active() != 0 &&
-                    dcad_gui_key_chord_pressed(keyEnter) != 0)
-                    submit = true;
+                    dcad_gui_align_text_to_frame_padding();
+                    dcad_gui_text_colored("Free models - Up/Down select, Enter apply, Esc cancel"
+                                          .toStringz, 0.40f, 0.40f, 0.40f, 1);
 
-                if (submit)
-                {
-                    agentPromptFocus = true;
-                    auto text = fromStringz(agentPrompt.ptr).idup;
-                    immutable command = parseAgentCommand(text);
-                    if (command.valid)
+                    immutable activeModel = freeAgentModelIndex(agentModelID);
+                    float pickX, pickY;
+                    dcad_gui_get_cursor_screen_pos(&pickX, &pickY);
+                    immutable pickRoom = (wy + wh - px(8)) - pickY - px(40);
+                    if (dcad_gui_begin_child("##agent-models", 0,
+                            pickRoom > px(120) ? pickRoom : px(120),
+                            childFlagsNone))
                     {
-                        agentPrompt[] = '\0';
-                        runAgentCommand(text);
+                        foreach (index, model; freeAgentModels)
+                        {
+                            auto label = (cast(int) index == activeModel
+                                          ? "* " : "  ") ~ model.id
+                                       ~ " - " ~ model.name;
+                            if (dcad_gui_selectable(label.toStringz,
+                                    cast(int) index == agentModelPicker ? 1 : 0) != 0 &&
+                                dcad_gui_mouse_clicked(mouseLeft) != 0)
+                            {
+                                agentModelPicker = cast(int) index;
+                                agentModelPickerApply = true;
+                            }
+                        }
                     }
-                    else if (!agent.busy && text.strip.length &&
-                             agent.send(text, currentFile))
+                    dcad_gui_end_child();
+
+                    if (dcad_gui_is_key_pressed(keyUpArrow) != 0)
+                        agentModelPicker = agentModelPickerMove(agentModelPicker, -1, rows);
+                    if (dcad_gui_is_key_pressed(keyDownArrow) != 0)
+                        agentModelPicker = agentModelPickerMove(agentModelPicker, 1, rows);
+                    if (dcad_gui_is_key_pressed(keyEnter) != 0)
+                        agentModelPickerApply = true;
+                    if (dcad_gui_is_key_pressed(keyEscape) != 0)
                     {
-                        agentPrompt[] = '\0';
-                        agentPromptHistory.setEntries(agent.promptHistory());
-                        status = "Big Pickle prompt sent";
+                        agentModelPicker = -1;
+                        agentPromptFocus = true;
+                    }
+                    if (agentModelPickerApply && agentModelPicker >= 0)
+                    {
+                        setAgentModel(freeAgentModels[agentModelPicker].id);
+                        agentModelPicker = -1;
+                        agentModelPickerApply = false;
+                        agentPromptFocus = true;
+                    }
+                }
+                else
+                {
+                    if (agentPromptFocus)
+                    {
+                        dcad_gui_set_keyboard_focus_here();
+                        agentPromptFocus = false;
+                    }
+                    bool submit = dcad_gui_input_text_multiline_plain_history(
+                        "##agent-prompt", agentPrompt.ptr,
+                        cast(int) agentPrompt.length, ww - px(24), px(64),
+                        inputTextFlagsEnterReturnsTrue |
+                        inputTextFlagsCtrlEnterForNewLine |
+                        inputTextFlagsNoHorizontalScroll |
+                        inputTextFlagsWordWrap,
+                        &dcad_agent_prompt_history,
+                        &g_agentPromptHistoryContext) != 0;
+
+                    if (dcad_gui_is_item_active() != 0 &&
+                        dcad_gui_key_chord_pressed(keyEnter) != 0)
+                        submit = true;
+
+                    if (submit)
+                    {
+                        agentPromptFocus = true;
+                        auto text = fromStringz(agentPrompt.ptr).idup;
+                        immutable command = parseAgentCommand(text);
+                        if (command.valid)
+                        {
+                            agentPrompt[] = '\0';
+                            runAgentCommand(text);
+                        }
+                        else if (!agent.busy && text.strip.length &&
+                                 agent.send(text, currentFile))
+                        {
+                            agentPrompt[] = '\0';
+                            agentPromptHistory.setEntries(agent.promptHistory());
+                            status = "Prompt sent to " ~
+                                     agentModelName(agentModelID);
+                        }
                     }
                 }
 
                 dcad_gui_spacing();
                 dcad_gui_align_text_to_frame_padding();
-                auto hint = agent.busy
-                    ? "Esc interrupts - /commands"
-                    : "Enter sends - Esc interrupts - /commands";
+                auto hint = agentModelPicker >= 0
+                    ? "Up/Down select - Enter apply - Esc cancel"
+                    : (agent.busy
+                        ? "Esc interrupts - /commands - " ~
+                          agentModelName(agentModelID)
+                        : "Enter sends - Esc interrupts - /commands - " ~
+                          agentModelName(agentModelID));
                 dcad_gui_text_colored(hint.toStringz, 0.40f, 0.40f, 0.40f, 1);
             }
         }

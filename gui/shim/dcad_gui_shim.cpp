@@ -909,6 +909,10 @@ extern "C" int dcad_gui_key_chord_pressed(int keyChord)
 {
     return ImGui::IsKeyChordPressed(static_cast<ImGuiKeyChord>(keyChord)) ? 1 : 0;
 }
+extern "C" int dcad_gui_is_key_pressed(int key)
+{
+    return ImGui::IsKeyPressed(static_cast<ImGuiKey>(key), false) ? 1 : 0;
+}
 extern "C" int dcad_gui_mouse_clicked(int button)
 {
     return ImGui::IsMouseClicked(button) ? 1 : 0;

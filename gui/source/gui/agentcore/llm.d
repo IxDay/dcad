@@ -45,6 +45,15 @@ bool isFreeAgentModel(string id)
     return false;
 }
 
+/// Position of a model in the picker list, or 0 when it is not in the catalog
+/// (the picker always opens on a valid row).
+int freeAgentModelIndex(string id)
+{
+    foreach (index, model; freeAgentModels)
+        if (model.id == id) return cast(int) index;
+    return 0;
+}
+
 string agentModelName(string id)
 {
     foreach (model; freeAgentModels)

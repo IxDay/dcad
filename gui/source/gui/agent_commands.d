@@ -49,6 +49,17 @@ string[] agentCommandArgs(string args)
     return result;
 }
 
+/// Move the `/models` picker highlight by `delta` rows, wrapping at either
+/// end. An empty list has no valid row.
+int agentModelPickerMove(int index, int delta, int count)
+{
+    if (count <= 0) return -1;
+    if (index < 0 || index >= count) return 0;
+    int next = (index + delta) % count;
+    if (next < 0) next += count;
+    return next;
+}
+
 /// Text shown by `/commands` and `/help`.
 string agentCommandHelp()
 {
@@ -58,7 +69,8 @@ string agentCommandHelp()
          ~ "/diff                show or hide the staged diff\n"
          ~ "/keep                keep staged edits\n"
          ~ "/undo                revert staged edits\n"
-         ~ "/models [id]         list free models or switch model\n"
+         ~ "/models              open the free-model picker\n"
+         ~ "/models <id>         switch directly to a free model\n"
          ~ "/model [id]          show the active model or switch it\n"
          ~ "/auth <key|public>   save key/URL in .dcad/config.toml\n"
          ~ "/status              show session and agent state\n";

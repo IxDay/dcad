@@ -84,9 +84,12 @@ prompt. The pane is keyboard-first: Enter submits a prompt, Up/Down cycle the
 project's prompt history, Esc interrupts a running turn from any tab, and
 Cmd/Ctrl+Enter inserts a newline. Type
 `/commands` for every action, including `/stop`, `/diff`, `/keep`, `/undo`,
-`/models`, `/model`, `/auth` and `/status`. `/models` lists the free models and
-`/models <id>` switches the active model; the choice is saved in
-`.dcad/config.toml`. Model edits are staged through those slash commands, which
+`/models`, `/model`, `/auth` and `/status`. `/models` opens a keyboard picker:
+Up/Down move the highlight, Enter applies, Esc cancels, and clicking a row works
+too. `/models <id>` switches directly. The active model is shown in the prompt
+hint and saved in `.dcad/config.toml`. If `DCAD_AGENT_MODEL` is exported it wins
+over the picker, and dcad says so instead of silently keeping the old model.
+Model edits are staged through those slash commands, which
 refresh the open editor after a change is applied or restored.
 
 Agent history belongs to the project: every created or bare opened project gets
@@ -115,7 +118,7 @@ working with compiler diagnostics and reports that state in the status line.
 | Run script | Cmd/Ctrl+Enter, or the Run icon (Code tab) |
 | Send agent prompt | Enter in the Agent prompt; Cmd/Ctrl+Enter adds a newline |
 | Cycle agent prompt history | Up/Down in the Agent prompt |
-| List or switch free models | `/models` or `/models <id>` in the Agent prompt |
+| List or switch free models | `/models` opens the picker; Up/Down, Enter, Esc |
 | Stop agent turn | Esc, or `/stop` in the Agent prompt |
 | Review or revert agent edit | Diff, Keep and Undo (Agent tab) |
 | D completion | Cmd/Ctrl+Space in the Code tab (requires `serve-d`) |

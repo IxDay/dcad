@@ -25,7 +25,8 @@ import gui.agent : AgentBridge, AgentChatMessage, AgentEvent, AgentEventType,
                    agentHistoryFilePath, agentModelName, appendAgentHistory,
                    bigPickleModel, chatCompletionsURL, decodeAgentLine,
                    decodeAgentEvent, freeAgentModels, isAgentStreamDone,
-                   isFreeAgentModel, makeChatRequest, parseChatCompletionChunk,
+                   isFreeAgentModel, freeAgentModelIndex, makeChatRequest,
+                   parseChatCompletionChunk,
                    projectAgentEvent, makeSessionId, PromptHistory,
                    promptHistoryEntries, readAgentHistory,
                    writeAgentHistorySnapshot;
@@ -37,7 +38,7 @@ import gui.agentcore.schema : AgentFinishReason, agentBoolField, agentField,
                           normalizeFinishReason, parseAgentPromptInput,
                           parseAgentSessionInfo;
 import gui.agent_commands : agentCommandArgs, agentCommandHelp,
-                            parseAgentCommand;
+                            agentModelPickerMove, parseAgentCommand;
 import gui.agentcore.sse : AgentSSEEvent, AgentSSEParser;
 import gui.imgui : dcad_gui_font_selftest;
 import gui.lsp.bridge : DLspBridge, LspMemoryChannel, LspSnapshot;
@@ -346,6 +347,21 @@ int main(string[] args)
         !help.canFind("/status"))
     {
         stderr.writeln("agent slash command parsing failed");
+        return 1;
+    }
+
+    // /models opens a keyboard picker: navigation wraps, and the active model
+    // always resolves to a valid start row.
+    immutable pickerCount = cast(int) freeAgentModels.length;
+    if (agentModelPickerMove(freeAgentModelIndex(bigPickleModel), -1, pickerCount)
+            != pickerCount - 1 ||
+        agentModelPickerMove(pickerCount - 1, 1, pickerCount) != 0 ||
+        agentModelPickerMove(0, 1, pickerCount) != 1 ||
+        agentModelPickerMove(0, -1, 0) != -1 ||
+        freeAgentModelIndex("deepseek-v4.1-flash-free") != 2 ||
+        freeAgentModelIndex("not-a-model") != 0)
+    {
+        stderr.writeln("model picker navigation failed");
         return 1;
     }
 

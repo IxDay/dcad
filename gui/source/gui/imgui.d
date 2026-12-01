@@ -184,6 +184,7 @@ extern(C) nothrow @nogc
     int   dcad_gui_mouse_down(int button);
     int   dcad_gui_mouse_clicked(int button);
     int   dcad_gui_key_chord_pressed(int keyChord);
+    int   dcad_gui_is_key_pressed(int key);
 
     // TextEditor
     void*       dcad_textedit_new();
