@@ -29,7 +29,7 @@ import gui.agent : AgentBridge, AgentChatMessage, AgentEvent, AgentEventType,
                    parseChatCompletionChunk,
                    projectAgentEvent, makeSessionId, PromptHistory,
                    promptHistoryEntries, readAgentHistory,
-                   writeAgentHistorySnapshot;
+                   writeAgentHistorySnapshot, agentCliArgs;
 import gui.agentcore.credentials : AgentCredential, AgentCredentials,
                               defaultAgentBaseURL, publicAgentAPIKey;
 import gui.agentcore.patches : AgentChangeRecorder, revertEventData;
@@ -362,6 +362,18 @@ int main(string[] args)
         freeAgentModelIndex("not-a-model") != 0)
     {
         stderr.writeln("model picker navigation failed");
+        return 1;
+    }
+
+    // The legacy client bridge forwards the selected model so /models keeps
+    // working there during the transition.
+    auto cliArgs = agentCliArgs(
+        "ses_test", "/tmp/project", "project", "",
+        "deepseek-v4.1-flash-free", "hello");
+    if (!cliArgs.canFind("--model") ||
+        !cliArgs.canFind("opencode/deepseek-v4.1-flash-free"))
+    {
+        stderr.writeln("official-client model forwarding failed");
         return 1;
     }
 

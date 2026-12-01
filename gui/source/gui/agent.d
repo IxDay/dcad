@@ -64,7 +64,8 @@ import std.file : exists, mkdirRecurse, readText, write;
 import std.format : format;
 import std.json : JSONType, JSONValue, parseJSON;
 import std.path : buildPath;
-import std.process : Config, Pid, Redirect, environment, pipeProcess, wait, kill;
+import std.process : Config, Pid, Redirect, environment, pipeProcess,
+                     wait, kill;
 import std.stdio : File;
 import std.string : strip;
 
@@ -488,6 +489,27 @@ bool decodeAgentLine(string line, ref AgentMessage[] messages, ref string status
     }
 }
 
+/// Arguments for the legacy official-client bridge. The selected model is
+/// forwarded so `/models` keeps working when prompts run through the client.
+string[] agentCliArgs(string sessionId, string projectRoot, string projectName,
+                      string activeFile, string model, string prompt)
+{
+    string[] args = [
+        "opencode", "--standalone", "run",
+        "--session", sessionId,
+        "--format", "json",
+        "--auto",
+        "--archived",
+        "--title", "dcad - " ~ (projectName.length ? projectName : "project")
+    ];
+    if (model.length) args ~= ["--model", "opencode/" ~ model];
+    if (activeFile.length) args ~= ["--file", activeFile];
+    args ~= format("dcad project: %s\nProject root: %s\nActive file: %s\n\n%s",
+        projectName.length ? projectName : "(unnamed)",
+        projectRoot, activeFile.length ? activeFile : "(none)", prompt);
+    return args;
+}
+
 /// Live bridge owned by the GUI thread.
 final class AgentBridge
 {
@@ -527,6 +549,23 @@ final class AgentBridge
     {
         close();
         transport = selected;
+    }
+
+    /// True when prompts run in the in-process D core rather than the
+    /// installed opencode client.
+    bool isEmbedded() const @property
+    {
+        return transport !is null;
+    }
+
+    /// Route prompts through the installed official client. Its own transport
+    /// and credentials carry the free-tier entitlement that the public
+    /// inference key does not. Kept for the transition; the embedded core is
+    /// the default and the two paths share the same free-tier quota.
+    void useCli()
+    {
+        close();
+        transport = null;
     }
 
     /// Current project credential. Environment overrides win over the saved
@@ -733,23 +772,8 @@ final class AgentBridge
         if (transport !is null)
             return sendEmbedded(activeFile);
 
-        string[] args = [
-            "opencode", "--standalone", "run",
-            "--session", sessionId,
-            "--format", "json",
-            "--auto",
-            "--archived",
-            "--title", "dcad - " ~ (projectName.length ? projectName : "project")
-        ];
-        if (activeFile.length)
-            args ~= ["--file", activeFile];
-
-        auto context = format("dcad project: %s\nProject root: %s\nActive file: %s\n\n%s",
-            projectName.length ? projectName : "(unnamed)",
-            projectRoot,
-            activeFile.length ? activeFile : "(none)",
-            prompt);
-        args ~= context;
+        string[] args = agentCliArgs(sessionId, projectRoot, projectName,
+                                     activeFile, credential().model, prompt);
 
         // A private server honours OPENCODE_DB, keeping opencode's own session
         // database in dcad's app cache. Config/auth paths stay unchanged so the
