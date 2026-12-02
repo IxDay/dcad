@@ -356,6 +356,26 @@ private final class AgentCoreWorkerState
                     channel.pushLogin(generation, "refreshed", "", "", "",
                                       refreshed.tokens);
                 }
+                else if (refreshed.kind == AgentTokenPoll.failed)
+                {
+                    if (refreshed.error.canFind("invalid_grant"))
+                    {
+                        // The account signed out; drop the dead tokens and
+                        // fall back to the saved key or the public tier.
+                        credential.accessToken = null;
+                        credential.refreshToken = null;
+                        credential.expiresAt = 0;
+                        credential.orgID = null;
+                        runner.setCredential(credential);
+                        channel.pushLogin(generation, "expired", "", "",
+                                          refreshed.error,
+                                          AgentConsoleTokens.init);
+                    }
+                    else
+                        channel.pushLogin(generation, "refresh_failed", "", "",
+                                          refreshed.error,
+                                          AgentConsoleTokens.init);
+                }
             }
             runner.run(prompt, activeFile,
                 delegate(AgentEvent event) {
@@ -1083,15 +1103,43 @@ final class AgentBridge
 
         foreach (msg; loginEvents)
         {
-            if (msg.generation != loginGeneration) continue;
             if (msg.kind == "refreshed")
             {
+                // Refresh is reported with the session generation, not the
+                // login generation. Persist the rotated refresh token even if
+                // the prompt that triggered the refresh was cancelled.
+                if (msg.generation != generation &&
+                    msg.generation != loginGeneration)
+                    continue;
                 (new AgentCredentials()).saveOAuth(
                     msg.access, msg.refresh, msg.expiresAt, msg.orgID,
                     projectRoot);
                 markDirty();
                 continue;
             }
+            if (msg.kind == "expired" || msg.kind == "refresh_failed")
+            {
+                if (msg.generation != generation &&
+                    msg.generation != loginGeneration)
+                    continue;
+                if (msg.kind == "expired")
+                {
+                    (new AgentCredentials()).clearOAuth(projectRoot);
+                    appendMessage(messages, AgentMessage(AgentRole.error,
+                        "OpenCode Console session expired. Run /login to "
+                        ~ "reconnect. This turn uses the saved key or the "
+                        ~ "public free tier."));
+                    status = "Agent signed out";
+                }
+                else
+                    appendMessage(messages, AgentMessage(AgentRole.error,
+                        "Could not refresh the OpenCode Console token: " ~
+                        msg.error));
+                revision++;
+                markDirty();
+                continue;
+            }
+            if (msg.generation != loginGeneration) continue;
             switch (msg.kind)
             {
                 case "code":

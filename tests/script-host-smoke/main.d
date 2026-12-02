@@ -1005,6 +1005,37 @@ int main(string[] args)
         return 1;
     }
 
+    // Refresh rotates both tokens, and an expired access token is refreshed
+    // before the next prompt instead of being sent until it 401s.
+    auto refreshTransport = new AgentMemoryTransport([
+        `{"access_token":"tok2","refresh_token":"ref2",` ~
+        `"expires_in":3600,"org_id":"org2"}`,
+    ]);
+    auto refreshAuth = new AgentConsoleAuth(refreshTransport);
+    auto refreshed = refreshAuth.refresh("ref1");
+    auto expiring = AgentCredential("test-key", defaultAgentBaseURL,
+                                    "big-pickle");
+    expiring.accessToken = "old";
+    expiring.refreshToken = "ref1";
+    expiring.expiresAt = 1_000;
+    auto fresh = expiring;
+    fresh.accessToken = "new";
+    fresh.expiresAt = 4_000_000_000;
+    if (refreshed.kind != AgentTokenPoll.success ||
+        refreshed.tokens.accessToken != "tok2" ||
+        refreshed.tokens.refreshToken != "ref2" ||
+        refreshed.tokens.orgID != "org2" ||
+        !refreshTransport.lastRequest.body.canFind("refresh_token") ||
+        !refreshTransport.lastRequest.body.canFind("ref1") ||
+        !expiring.needsRefresh(1_001) ||
+        fresh.needsRefresh(1_001) ||
+        expiring.bearerToken != "old" ||
+        !expiring.usesOAuth)
+    {
+        stderr.writeln("console token refresh failed");
+        return 1;
+    }
+
     // The override relocates config.toml for automation and CI.
     environment["DCAD_AGENT_CONFIG_DIR"] = buildPath(workDir, "agent-config");
     credentials.save(AgentCredential("override-key", defaultAgentBaseURL));
