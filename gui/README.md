@@ -92,6 +92,8 @@ hint and saved in `.dcad/config.toml`. If `DCAD_AGENT_MODEL` is exported it wins
 over the picker, and dcad says so instead of silently keeping the old model.
 Model edits are staged through those slash commands, which
 refresh the open editor after a change is applied or restored.
+Agent messages wrap to the pane width and are selectable: drag across text,
+then Ctrl/Cmd+C copies it; Ctrl/Cmd+A selects the whole message.
 
 Agent history belongs to the project: every created or bare opened project gets
 a `.dcad/` directory containing `config.toml` (the canonical project marker),
@@ -123,6 +125,7 @@ working with compiler diagnostics and reports that state in the status line.
 | Run script | Cmd/Ctrl+Enter, or the Run icon (Code tab) |
 | Send agent prompt | Enter in the Agent prompt; Cmd/Ctrl+Enter adds a newline |
 | Cycle agent prompt history | Up/Down in the Agent prompt |
+| Select or copy agent text | Drag across a message; Ctrl/Cmd+C copies |
 | List or switch free models | `/models` opens the picker; Up/Down, Enter, Esc |
 | Sign in to OpenCode Console | `/login` (open the URL, enter the code) |
 | Sign out | `/logout` |

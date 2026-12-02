@@ -118,6 +118,8 @@ extern(C) nothrow @nogc
     void dcad_gui_text(const(char)* text);
     void dcad_gui_text_wrapped(const(char)* text);
     void dcad_gui_text_colored(const(char)* text, float r, float g, float b, float a);
+    void dcad_gui_text_selectable(const(char)* id, const(char)* text,
+                                  float r, float g, float b, float a);
     void dcad_gui_overlay_text(float x, float y, const(char)* text,
                                float r, float g, float b, float a);
     int  dcad_gui_button(const(char)* label);

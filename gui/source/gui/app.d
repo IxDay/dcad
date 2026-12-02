@@ -1205,7 +1205,8 @@ void main(string[] args)
                     if (dcad_gui_begin_child("##error", 0,
                                              errRoom > px(60) ? errRoom : px(60),
                                              childFlagsBorders))
-                        dcad_gui_text_wrapped(lastError.toStringz);
+                        dcad_gui_text_selectable("##error-text",
+                            lastError.toStringz, 0.25f, 0.25f, 0.25f, 1);
                     dcad_gui_end_child();
                 }
 
@@ -1258,7 +1259,7 @@ void main(string[] args)
                                          logRoom > px(80) ? logRoom : px(80),
                                          childFlagsNone))
                 {
-                    foreach (msg; agent.messages)
+                    foreach (index, msg; agent.messages)
                     {
                         string prefix;
                         float r, g, b;
@@ -1285,8 +1286,12 @@ void main(string[] args)
                                 r = 0.56f; g = 0.56f; b = 0.56f;
                                 break;
                         }
-                        dcad_gui_text_colored(
-                            (prefix ~ msg.text ~ "\n\n").toStringz, r, g, b, 1);
+                        // Read-only inputs give each message drag-selection,
+                        // Ctrl/Cmd+C and word wrap while keeping its role colour.
+                        auto line = prefix ~ msg.text ~ "\n\n";
+                        dcad_gui_text_selectable(
+                            format("##agent-msg-%d", cast(int) index).toStringz,
+                            line.toStringz, r, g, b, 1);
                     }
                     if (agent.revision != agentRevision)
                     {
@@ -1301,7 +1306,8 @@ void main(string[] args)
                     dcad_gui_spacing();
                     if (dcad_gui_begin_child("##agent-diff", 0, px(96),
                                              childFlagsNone))
-                        dcad_gui_text_wrapped(agent.patchDiff().toStringz);
+                        dcad_gui_text_selectable("##agent-diff-text",
+                            agent.patchDiff().toStringz, 0.25f, 0.25f, 0.25f, 1);
                     dcad_gui_end_child();
                 }
 

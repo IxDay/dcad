@@ -557,6 +557,51 @@ extern "C" void dcad_gui_text_colored(const char* text, float r, float g, float 
 {
     ImGui::TextColored(ImVec4(r, g, b, a), "%s", text);
 }
+
+// Read-only, word-wrapped text that behaves like a real text field: drag to
+// select, Ctrl/Cmd+C to copy, Ctrl/Cmd+A to select all. The height is derived
+// from the wrapped layout so the widget never grows its own scrollbar; the
+// surrounding child window keeps owning scrolling.
+extern "C" void dcad_gui_text_selectable(const char* id, const char* text,
+                                         float r, float g, float b, float a)
+{
+    if (text == NULL)
+        text = "";
+
+    ImGuiStyle& style = ImGui::GetStyle();
+    ImGuiContext& ctx = *GImGui;
+
+    // Keep the transcript's flat look: no frame or child border, no horizontal
+    // padding, and the message's own role colour.
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(r, g, b, a));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+
+    const float wrap_width = ImMax(1.0f,
+        ImGui::GetContentRegionAvail().x - style.ScrollbarSize);
+    // Match InputText's own word-wrap mode (it keeps blanks) so the derived
+    // height produces exactly the same number of visual lines.
+    const ImVec2 text_size = ImFontCalcTextSizeEx(ctx.Font, ctx.FontSize, FLT_MAX,
+        wrap_width, text, NULL, NULL, NULL, NULL,
+        ImDrawTextFlags_WrapKeepBlanks);
+    // InputTextLineIndexBuild() counts the empty line after a trailing '\n'
+    // (transcript messages end with one), while CalcTextSize() does not.
+    const size_t text_len = strlen(text);
+    float text_height = text_size.y;
+    if (text_len > 0 && text[text_len - 1] == '\n')
+        text_height += ctx.FontSize;
+    const ImVec2 size(0.0f, text_height + style.FramePadding.y * 2.0f + 2.0f);
+
+    ImGui::InputTextMultiline(id, const_cast<char*>(text), text_len + 1,
+                              size, ImGuiInputTextFlags_ReadOnly |
+                                    ImGuiInputTextFlags_WordWrap |
+                                    ImGuiInputTextFlags_NoHorizontalScroll);
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(3);
+}
 extern "C" void dcad_gui_overlay_text(float x, float y, const char* text,
                                        float r, float g, float b, float a)
 {
