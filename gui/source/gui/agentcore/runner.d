@@ -62,6 +62,12 @@ final class AgentSessionRunner
         this.maxSteps = maxSteps;
     }
 
+    /// Replace the credential after a token refresh, before a run starts.
+    void setCredential(AgentCredential value)
+    {
+        credential = value;
+    }
+
     void run(string prompt, string activeFile,
              scope void delegate(AgentEvent) emit,
              scope bool delegate() cancelled,
@@ -97,8 +103,10 @@ final class AgentSessionRunner
 
             auto request = AgentHTTPRequest();
             request.url = chatCompletionsURL(credential.baseURL);
-            request.headers["Authorization"] = "Bearer " ~ credential.apiKey;
+            request.headers["Authorization"] = "Bearer " ~ credential.bearerToken;
             request.headers["Content-Type"] = "application/json";
+            if (credential.orgID.length)
+                request.headers["x-org-id"] = credential.orgID;
             immutable model = credential.model.length
                 ? credential.model : bigPickleModel;
             request.body = makeChatRequest(model, messages,

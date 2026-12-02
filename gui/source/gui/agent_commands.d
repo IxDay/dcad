@@ -73,5 +73,7 @@ string agentCommandHelp()
          ~ "/models <id>         switch directly to a free model\n"
          ~ "/model [id]          show the active model or switch it\n"
          ~ "/auth <key|public>   save key/URL in .dcad/config.toml\n"
+         ~ "/login               sign in to OpenCode Console (device code)\n"
+         ~ "/logout              forget the console login\n"
          ~ "/status              show session and agent state\n";
 }

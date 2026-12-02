@@ -705,12 +705,23 @@ void main(string[] args)
                 agent.note("Credentials saved in .dcad/config.toml");
                 break;
             }
+            case "login":
+                agent.beginLogin();
+                break;
+            case "logout":
+                agent.logout();
+                break;
             case "status":
             {
                 auto session = agent.sessionId.length ? agent.sessionId : "(new)";
+                auto cred = agent.credential();
                 agent.note("Session: " ~ session ~ "\nRunning: " ~
                            (agent.busy ? "yes" : "no") ~ "\nStaged change: " ~
-                           (agent.hasPatch ? "yes" : "no"));
+                           (agent.hasPatch ? "yes" : "no") ~ "\nAccount: " ~
+                           (cred.usesOAuth
+                                ? "OpenCode Console" ~
+                                  (cred.orgID.length ? " (" ~ cred.orgID ~ ")" : "")
+                                : "free public key"));
                 break;
             }
             default:
@@ -1239,7 +1250,8 @@ void main(string[] args)
                 float cursorX, cursorY;
                 dcad_gui_get_cursor_screen_pos(&cursorX, &cursorY);
                 // One config read per frame drives the picker marker and hint.
-                immutable agentModelID = agent.credential().model;
+                auto agentCred = agent.credential();
+                immutable agentModelID = agentCred.model;
                 immutable logReserve = agentModelPicker >= 0 ? px(240) : px(104);
                 immutable logRoom = (wy + wh - px(8)) - cursorY - logReserve;
                 if (dcad_gui_begin_child("##agent-log", 0,
@@ -1397,9 +1409,11 @@ void main(string[] args)
                     ? "Up/Down select - Enter apply - Esc cancel"
                     : (agent.busy
                         ? "Esc interrupts - /commands - " ~
-                          agentModelName(agentModelID)
+                          agentModelName(agentModelID) ~
+                          (agentCred.usesOAuth ? " - console" : " - public")
                         : "Enter sends - Esc interrupts - /commands - " ~
-                          agentModelName(agentModelID));
+                          agentModelName(agentModelID) ~
+                          (agentCred.usesOAuth ? " - console" : " - public"));
                 dcad_gui_text_colored(hint.toStringz, 0.40f, 0.40f, 0.40f, 1);
             }
         }

@@ -84,7 +84,8 @@ prompt. The pane is keyboard-first: Enter submits a prompt, Up/Down cycle the
 project's prompt history, Esc interrupts a running turn from any tab, and
 Cmd/Ctrl+Enter inserts a newline. Type
 `/commands` for every action, including `/stop`, `/diff`, `/keep`, `/undo`,
-`/models`, `/model`, `/auth` and `/status`. `/models` opens a keyboard picker:
+`/models`, `/model`, `/auth`, `/login`, `/logout` and `/status`. `/models`
+opens a keyboard picker:
 Up/Down move the highlight, Enter applies, Esc cancels, and clicking a row works
 too. `/models <id>` switches directly. The active model is shown in the prompt
 hint and saved in `.dcad/config.toml`. If `DCAD_AGENT_MODEL` is exported it wins
@@ -100,9 +101,13 @@ credentials are dcad-owned and stay in that project config; `/auth` preserves
 the project metadata, and the installed OpenCode auth store is not read. Free
 `big-pickle` (Big Pickle) needs no account: like OpenCode, dcad sends
 the public key `public` when no key is configured, with free usage rate-limited
-per network. `DCAD_AGENT_API_KEY`, `DCAD_AGENT_BASE_URL`,
+per network. `/login` starts the same OpenCode Console device flow the official
+client uses: dcad shows a URL and a short code, then polls for an account token
+and stores it in the project config. `/logout` forgets it. The account token is
+dcad's own copy; the installed OpenCode auth store is still never read.
+`DCAD_AGENT_API_KEY`, `DCAD_AGENT_BASE_URL`,
 `DCAD_AGENT_MODEL` and `DCAD_AGENT_CONFIG_DIR` override the persisted values for
-automation.
+automation; an exported `DCAD_AGENT_API_KEY` wins over a saved console login.
 
 The editor uses only the fixed `serve-d` language server. dcad looks for it in
 `DCAD_LSP_EXECUTABLE`, then beside the app resources, then on `PATH`; there is no
@@ -119,6 +124,8 @@ working with compiler diagnostics and reports that state in the status line.
 | Send agent prompt | Enter in the Agent prompt; Cmd/Ctrl+Enter adds a newline |
 | Cycle agent prompt history | Up/Down in the Agent prompt |
 | List or switch free models | `/models` opens the picker; Up/Down, Enter, Esc |
+| Sign in to OpenCode Console | `/login` (open the URL, enter the code) |
+| Sign out | `/logout` |
 | Stop agent turn | Esc, or `/stop` in the Agent prompt |
 | Review or revert agent edit | Diff, Keep and Undo (Agent tab) |
 | D completion | Cmd/Ctrl+Space in the Code tab (requires `serve-d`) |

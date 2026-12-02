@@ -29,9 +29,11 @@ import gui.agent : AgentBridge, AgentChatMessage, AgentEvent, AgentEventType,
                    parseChatCompletionChunk,
                    projectAgentEvent, makeSessionId, PromptHistory,
                    promptHistoryEntries, readAgentHistory,
-                   writeAgentHistorySnapshot, agentCliArgs;
+                   writeAgentHistorySnapshot, agentCliArgs,
+                   AgentConsoleAuth, AgentTokenPoll;
 import gui.agentcore.credentials : AgentCredential, AgentCredentials,
                               defaultAgentBaseURL, publicAgentAPIKey;
+import gui.agentcore.native_transport : AgentNativeTransport;
 import gui.agentcore.patches : AgentChangeRecorder, revertEventData;
 import gui.agentcore.schema : AgentFinishReason, agentBoolField, agentField,
                           agentStringField, finishReasonName,
@@ -51,6 +53,23 @@ import gui.script_host : ScriptHost;
 
 int main(string[] args)
 {
+    // Manual probe for the real device endpoint; CI never sets this.
+    if (environment.get("DCAD_LIVE_LOGIN", "") == "1")
+    {
+        auto auth = new AgentConsoleAuth(new AgentNativeTransport());
+        auto device = auth.startDevice();
+        writeln("device valid=", device.valid, " code=", device.userCode,
+                " url=", device.verificationURL,
+                " expires=", device.expiresIn,
+                " interval=", device.interval);
+        if (device.valid)
+        {
+            auto pending = auth.poll(device.deviceCode);
+            writeln("first poll=", pending.kind);
+        }
+        return device.valid ? 0 : 1;
+    }
+
     // Release CI points this at the extracted launcher payload, so the same
     // script tests run against the private toolchain shipped to users.
     immutable overrideRoot = environment.get("DCAD_SCRIPT_HOST_ROOT", "");
@@ -344,6 +363,7 @@ int main(string[] args)
         !help.canFind("/stop") || !help.canFind("/diff") ||
         !help.canFind("/keep") || !help.canFind("/undo") ||
         !help.canFind("/models") || !help.canFind("/auth") ||
+        !help.canFind("/login") || !help.canFind("/logout") ||
         !help.canFind("/status"))
     {
         stderr.writeln("agent slash command parsing failed");
@@ -922,6 +942,68 @@ int main(string[] args)
     }
     environment["DCAD_AGENT_API_KEY"] = "";
     environment["DCAD_AGENT_MODEL"] = "";
+
+    // The device login stores console tokens beside the manual key. The access
+    // token is the bearer while it is present, and an environment key wins.
+    credentials.saveOAuth("access-1", "refresh-1", 1_800_000_000, "org-1",
+                          configProject);
+    auto oauth = credentials.load(configProject);
+    if (!oauth.usesOAuth || oauth.bearerToken != "access-1" ||
+        oauth.refreshToken != "refresh-1" || oauth.orgID != "org-1" ||
+        oauth.expiresAt != 1_800_000_000 || oauth.apiKey != "test-key")
+    {
+        stderr.writeln("console token persistence failed");
+        return 1;
+    }
+    environment["DCAD_AGENT_API_KEY"] = "env-key";
+    auto envOauth = credentials.load(configProject);
+    if (envOauth.usesOAuth || envOauth.bearerToken != "env-key")
+    {
+        stderr.writeln("environment key did not override console login");
+        return 1;
+    }
+    environment["DCAD_AGENT_API_KEY"] = "";
+    credentials.clearOAuth(configProject);
+    auto cleared = credentials.load(configProject);
+    if (cleared.usesOAuth || cleared.bearerToken != "test-key" ||
+        cleared.refreshToken.length || cleared.expiresAt != 0)
+    {
+        stderr.writeln("console logout did not restore the manual key");
+        return 1;
+    }
+
+    // Device flow: request a code, resolve the relative verification URL, and
+    // turn authorization_pending into an access token.
+    auto deviceTransport = new AgentMemoryTransport([
+        `{"device_code":"dc1","user_code":"ABCD-EFGH",` ~
+        `"verification_uri_complete":"/console/device?user_code=ABCD-EFGH&client_id=opencode-cli",` ~
+        `"expires_in":600,"interval":5}`,
+        `{"_tag":"DeviceTokenError","error":"authorization_pending"}`,
+        `{"access_token":"tok1","refresh_token":"ref1",` ~
+        `"expires_in":3600,"org_id":"org1"}`,
+    ]);
+    auto consoleAuth = new AgentConsoleAuth(deviceTransport);
+    auto device = consoleAuth.startDevice();
+    auto pending = consoleAuth.poll(device.deviceCode);
+    auto success = consoleAuth.poll(device.deviceCode);
+    if (!device.valid || device.userCode != "ABCD-EFGH" ||
+        device.verificationURL !=
+            "https://opencode.ai/console/device?user_code=ABCD-EFGH&client_id=opencode-cli" ||
+        device.expiresIn != 600 || device.interval != 5 ||
+        pending.kind != AgentTokenPoll.pending ||
+        success.kind != AgentTokenPoll.success ||
+        success.tokens.accessToken != "tok1" ||
+        success.tokens.refreshToken != "ref1" ||
+        success.tokens.orgID != "org1" || !success.tokens.valid ||
+        deviceTransport.calls != 3 ||
+        deviceTransport.lastRequest.url !=
+            "https://opencode.ai/console/auth/device/token" ||
+        !deviceTransport.lastRequest.body.canFind(
+            "urn:ietf:params:oauth:grant-type:device_code"))
+    {
+        stderr.writeln("console device flow failed");
+        return 1;
+    }
 
     // The override relocates config.toml for automation and CI.
     environment["DCAD_AGENT_CONFIG_DIR"] = buildPath(workDir, "agent-config");

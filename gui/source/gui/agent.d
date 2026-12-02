@@ -50,6 +50,10 @@ public import gui.agentcore.schema : AgentFinishReason, AgentModelRef,
 
 import gui.agentcore.paths : agentAppCacheDir, agentHistoryPath;
 import gui.agentcore.credentials : AgentCredentials;
+public import gui.agentcore.console_auth : AgentConsoleAuth, AgentConsoleTokens,
+                                    AgentDeviceCode, AgentTokenPoll,
+                                    AgentTokenPollResult;
+import gui.agentcore.native_transport : AgentNativeTransport;
 import gui.agentcore.permissions : AgentPermissions;
 import gui.agentcore.runner : AgentSessionRunner;
 import gui.agentcore.tools : AgentToolRegistry;
@@ -58,6 +62,7 @@ import std.algorithm : startsWith;
 import std.algorithm.searching : canFind;
 import core.sync.mutex : Mutex;
 import core.thread.osthread : Thread;
+import core.time : dur;
 import std.conv : to;
 import std.datetime.systime : Clock;
 import std.file : exists, mkdirRecurse, readText, write;
@@ -96,6 +101,20 @@ private struct AgentCoreDone
     string error;
 }
 
+/// Device-login progress from the worker to the GUI thread.
+private struct AgentLoginEvent
+{
+    ulong generation;
+    string kind;      // "code", "success", "refreshed", "error"
+    string url;
+    string code;
+    string error;
+    string access;
+    string refresh;
+    string orgID;
+    long expiresAt;
+}
+
 final class AgentCancelToken
 {
     private Mutex mutex;
@@ -125,6 +144,7 @@ private final class AgentChannel
     private AgentProcessDone[] results;
     private AgentCoreEvent[] coreEvents;
     private AgentCoreDone[] coreResults;
+    private AgentLoginEvent[] loginEvents;
 
     this()
     {
@@ -153,6 +173,26 @@ private final class AgentChannel
     {
         synchronized (mutex)
             coreResults ~= AgentCoreDone(generation, error);
+    }
+
+    void pushLogin(ulong generation, string kind, string url, string code,
+                   string error, AgentConsoleTokens tokens)
+    {
+        synchronized (mutex)
+            loginEvents ~= AgentLoginEvent(generation, kind, url, code, error,
+                                           tokens.accessToken,
+                                           tokens.refreshToken,
+                                           tokens.orgID,
+                                           tokens.expiresAt);
+    }
+
+    void takeLogin(ref AgentLoginEvent[] outEvents)
+    {
+        synchronized (mutex)
+        {
+            outEvents = loginEvents;
+            loginEvents = null;
+        }
     }
 
     void take(ref AgentPipeLine[] outLines, ref AgentProcessDone[] outResults)
@@ -301,6 +341,22 @@ private final class AgentCoreWorkerState
     {
         try
         {
+            if (credential.needsRefresh(Clock.currTime().toUnixTime()))
+            {
+                auto auth = new AgentConsoleAuth(transport);
+                auto refreshed = auth.refresh(credential.refreshToken);
+                if (refreshed.kind == AgentTokenPoll.success)
+                {
+                    credential.accessToken = refreshed.tokens.accessToken;
+                    credential.refreshToken = refreshed.tokens.refreshToken;
+                    credential.expiresAt = refreshed.tokens.expiresAt;
+                    if (refreshed.tokens.orgID.length)
+                        credential.orgID = refreshed.tokens.orgID;
+                    runner.setCredential(credential);
+                    channel.pushLogin(generation, "refreshed", "", "", "",
+                                      refreshed.tokens);
+                }
+            }
             runner.run(prompt, activeFile,
                 delegate(AgentEvent event) {
                     channel.pushEvent(generation, event);
@@ -311,6 +367,83 @@ private final class AgentCoreWorkerState
         }
         catch (Exception e)
             channel.pushCoreDone(generation, e.msg);
+    }
+}
+
+/// Runs the OpenCode Console device login off the GUI thread.
+private final class AgentLoginWorkerState
+{
+    AgentTransport transport;
+    ulong generation;
+    AgentChannel channel;
+    AgentCancelToken token;
+
+    this(AgentTransport transport, ulong generation, AgentChannel channel,
+         AgentCancelToken token)
+    {
+        this.transport = transport;
+        this.generation = generation;
+        this.channel = channel;
+        this.token = token;
+    }
+
+    void run()
+    {
+        try
+        {
+            auto auth = new AgentConsoleAuth(transport);
+            auto device = auth.startDevice(delegate() {
+                return token.isCancelled();
+            });
+            if (!device.valid)
+            {
+                channel.pushLogin(generation, "error", "", "",
+                    "Could not start the OpenCode login flow",
+                    AgentConsoleTokens.init);
+                return;
+            }
+
+            channel.pushLogin(generation, "code", device.verificationURL,
+                              device.userCode, "", AgentConsoleTokens.init);
+
+            immutable deadline = Clock.currTime().toUnixTime() + device.expiresIn;
+            int wait = device.interval;
+            while (!token.isCancelled() &&
+                   Clock.currTime().toUnixTime() < deadline)
+            {
+                Thread.sleep(dur!"seconds"(wait));
+                if (token.isCancelled()) break;
+                auto result = auth.poll(device.deviceCode, delegate() {
+                    return token.isCancelled();
+                });
+                final switch (result.kind)
+                {
+                    case AgentTokenPoll.pending:
+                        break;
+                    case AgentTokenPoll.slowDown:
+                        wait += 5;
+                        break;
+                    case AgentTokenPoll.success:
+                        channel.pushLogin(generation, "success", "", "", "",
+                                          result.tokens);
+                        return;
+                    case AgentTokenPoll.failed:
+                        channel.pushLogin(generation, "error", "", "",
+                                          result.error,
+                                          AgentConsoleTokens.init);
+                        return;
+                }
+            }
+            if (!token.isCancelled())
+                channel.pushLogin(generation, "error", "", "",
+                    "The login code expired. Run /login again.",
+                    AgentConsoleTokens.init);
+        }
+        catch (Exception e)
+        {
+            channel.pushLogin(generation, "error", "", "", e.msg,
+                              AgentConsoleTokens.init);
+        }
     }
 }
 
@@ -535,6 +668,11 @@ final class AgentBridge
     AgentTransport transport;
 
     private AgentCancelToken cancelToken;
+    private AgentCancelToken loginToken;
+    private ulong loginGeneration;
+    private bool loginActive;
+    private string loginURL;
+    private string loginCode;
     private string stagedPatchID;
     private bool editorRefreshRequested;
 
@@ -608,6 +746,68 @@ final class AgentBridge
         auto saved = (new AgentCredentials()).load(projectRoot);
         saved.model = model;
         (new AgentCredentials()).save(saved, projectRoot);
+    }
+
+    /// True while the device login is waiting for the browser.
+    bool loginWaiting() const @property
+    {
+        return loginActive;
+    }
+
+    /// Start the OpenCode Console device login. The worker requests a code,
+    /// reports it through drain(), then polls until the account authorizes it.
+    bool beginLogin()
+    {
+        if (!projectRoot.length) return false;
+        if (loginActive)
+        {
+            note("Already waiting for login. Open " ~ loginURL ~
+                 " and enter " ~ loginCode ~ ".");
+            return false;
+        }
+        loginActive = true;
+        loginURL = null;
+        loginCode = null;
+        loginToken = new AgentCancelToken();
+        immutable myGeneration = ++loginGeneration;
+
+        auto authTransport = transport !is null
+            ? transport : cast(AgentTransport) new AgentNativeTransport();
+        auto state = new AgentLoginWorkerState(
+            authTransport, myGeneration, channel, loginToken);
+        auto worker = new Thread(&state.run);
+        worker.isDaemon = true;
+        worker.start();
+
+        status = "Waiting for browser login...";
+        note("Requesting an OpenCode login code...");
+        return true;
+    }
+
+    /// Stop waiting for the device login.
+    void cancelLogin()
+    {
+        if (!loginActive) return;
+        loginGeneration++;
+        loginActive = false;
+        if (loginToken !is null)
+        {
+            loginToken.cancel();
+            loginToken = null;
+        }
+        note("Login cancelled");
+    }
+
+    /// Forget the saved console login; the manual key (or `public`) remains.
+    void logout()
+    {
+        if (!credential().usesOAuth)
+        {
+            note("Not signed in to OpenCode Console");
+            return;
+        }
+        (new AgentCredentials()).clearOAuth(projectRoot);
+        note("Signed out. Using the saved key or the free public tier.");
     }
 
     /// Append a local UI message without invoking the model. Used by slash
@@ -742,6 +942,13 @@ final class AgentBridge
             cancelToken.cancel();
             cancelToken = null;
         }
+        if (loginToken !is null)
+        {
+            loginToken.cancel();
+            loginToken = null;
+        }
+        loginGeneration++;
+        loginActive = false;
         if (hasPid)
         {
             try
@@ -869,8 +1076,57 @@ final class AgentBridge
         AgentProcessDone[] results;
         AgentCoreEvent[] coreEvents;
         AgentCoreDone[] coreResults;
+        AgentLoginEvent[] loginEvents;
         channel.take(lines, results);
         channel.takeCore(coreEvents, coreResults);
+        channel.takeLogin(loginEvents);
+
+        foreach (msg; loginEvents)
+        {
+            if (msg.generation != loginGeneration) continue;
+            if (msg.kind == "refreshed")
+            {
+                (new AgentCredentials()).saveOAuth(
+                    msg.access, msg.refresh, msg.expiresAt, msg.orgID,
+                    projectRoot);
+                markDirty();
+                continue;
+            }
+            switch (msg.kind)
+            {
+                case "code":
+                    loginURL = msg.url;
+                    loginCode = msg.code;
+                    appendMessage(messages, AgentMessage(AgentRole.status,
+                        "Open " ~ msg.url ~ "\nEnter code: " ~ msg.code));
+                    status = "Waiting for browser login...";
+                    revision++;
+                    break;
+                case "success":
+                    loginActive = false;
+                    loginToken = null;
+                    (new AgentCredentials()).saveOAuth(
+                        msg.access, msg.refresh, msg.expiresAt, msg.orgID,
+                        projectRoot);
+                    appendMessage(messages, AgentMessage(AgentRole.status,
+                        "Signed in to OpenCode Console. The next prompt uses "
+                        ~ "the account token."));
+                    status = "Agent ready";
+                    revision++;
+                    break;
+                case "error":
+                    loginActive = false;
+                    loginToken = null;
+                    appendMessage(messages, AgentMessage(AgentRole.error,
+                        "Login failed: " ~ msg.error));
+                    status = "Login failed";
+                    revision++;
+                    break;
+                default:
+                    break;
+            }
+            markDirty();
+        }
 
         foreach (msg; lines)
         {
