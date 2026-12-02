@@ -189,15 +189,18 @@ final class AgentSessionRunner
                 {
                     immutable limit = min(responseBody.length, 1024);
                     detail ~= ": " ~ responseBody[0 .. limit];
-                    // The free tier is a shared, time-windowed quota. The
-                    // official client reports the same limit once it is spent,
-                    // so say what the user can actually do about it.
+                    // The gateway reports the same 429 both for a spent daily
+                    // quota and for anonymous traffic it will not serve, so
+                    // name both causes and the action that fixes each one.
                     if (responseBody.canFind("FreeUsageLimitError") ||
                         responseBody.canFind("Free usage limit"))
-                        detail ~= "\n\nThe free tier is shared with the " ~
-                            "official OpenCode client and is currently " ~
-                            "exhausted. Wait for the window to reset, or " ~
-                            "use /auth <key> [url] with your own provider.";
+                        detail ~= "\n\nFree models need a signed-in account " ~
+                            "or the official OpenCode client; anonymous " ~
+                            "requests from other clients are refused. Run " ~
+                            "/login to connect an OpenCode account, or " ~
+                            "/auth <key> [url] to use your own provider. " ~
+                            "If you are already signed in, the daily free " ~
+                            "quota is spent until 00:00 UTC.";
                 }
                 JSONValue[string] dataObj = baseDataObject();
                 dataObj["error"] = JSONValue(detail);

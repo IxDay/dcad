@@ -724,7 +724,8 @@ int main(string[] args)
     bool sawQuotaHint;
     foreach (event; limitedEvents)
         if (event.name == "session.execution.failed" &&
-            event.error.canFind("shared with the official OpenCode client"))
+            event.error.canFind("Free models need a signed-in account") &&
+            event.error.canFind("/login"))
             sawQuotaHint = true;
     if (!sawQuotaHint)
     {
