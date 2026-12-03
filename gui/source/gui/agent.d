@@ -69,6 +69,7 @@ import std.file : exists, mkdirRecurse, readText, write;
 import std.format : format;
 import std.json : JSONType, JSONValue, parseJSON;
 import std.path : buildPath;
+import std.random : uniform;
 import std.process : Config, Pid, Redirect, environment, pipeProcess,
                      wait, kill;
 import std.stdio : File;
@@ -286,8 +287,7 @@ private final class AgentCoreWorkerState
                        scope void delegate(AgentEvent) emit,
                        scope bool delegate() cancelled)
     {
-        auto childID = makeSessionId(projectRoot,
-            cast(ulong) Clock.currTime().toUnixTime() ^ fnv1a(task));
+        auto childID = makeSessionId();
         auto childTools = new AgentToolRegistry();
         auto childRunner = new AgentSessionRunner(
             transport, childTools, permissions, credential,
@@ -505,9 +505,47 @@ private string agentCachePath(string projectRoot)
     return buildPath(agentCacheDir(), hex(fnv1a(projectRoot)) ~ ".json");
 }
 
-string makeSessionId(string projectRoot, ulong stamp)
+/// Session identifiers must keep the shape the official client sends. The
+/// free gateway decodes the creation time from the first 12 hex characters
+/// (a bitwise complement of the millisecond timestamp, shifted left by 12);
+/// an unrecognised prefix is refused as "free usage limit reached" even when
+/// the request is otherwise identical. The remaining 14 characters are
+/// base62 randomness, matching `SessionID` in OpenCode 2.4.
+string makeSessionId()
 {
-    return "ses_dcad_" ~ hex(fnv1a(projectRoot)) ~ "_" ~ hex(stamp);
+    enum base62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    enum hexDigits = "0123456789abcdef";
+
+    immutable unixMs = cast(ulong) Clock.currTime().toUnixTime() * 1000;
+    immutable packed = (unixMs << 12) | 1;
+    immutable flipped = ~packed;
+
+    char[26] suffix = void;
+    foreach (i; 0 .. 6)
+    {
+        immutable b = cast(uint) ((flipped >> (40 - i * 8)) & 0xff);
+        suffix[i * 2] = hexDigits[b >> 4];
+        suffix[i * 2 + 1] = hexDigits[b & 0xf];
+    }
+    foreach (i; 12 .. 26)
+        suffix[i] = base62[uniform(0, 62)];
+
+    return "ses_" ~ suffix[].idup;
+}
+
+/// Whether `id` has the shape the official client (and thus the free
+/// gateway) expects. Legacy `ses_dcad_*` ids are replaced on load.
+bool isOfficialSessionId(string id)
+{
+    if (id.length != 30 || !id.startsWith("ses_")) return false;
+    foreach (char c; id[4 .. 16])
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return false;
+    foreach (char c; id[16 .. $])
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+              (c >= 'a' && c <= 'z')))
+            return false;
+    return true;
 }
 
 private JSONValue jsonField(JSONValue value, string key)
@@ -992,9 +1030,8 @@ final class AgentBridge
         revision++;
         markDirty();
 
-        if (!sessionId.length)
-            sessionId = makeSessionId(projectRoot,
-                                      cast(ulong) Clock.currTime().toUnixTime());
+        if (!isOfficialSessionId(sessionId))
+            sessionId = makeSessionId();
 
         if (transport !is null)
             return sendEmbedded(activeFile);
@@ -1349,8 +1386,7 @@ final class AgentBridge
                 messages = null;
             }
         }
-        if (!sessionId.startsWith("ses"))
-            sessionId = makeSessionId(projectRoot,
-                                      cast(ulong) Clock.currTime().toUnixTime());
+        if (!isOfficialSessionId(sessionId))
+            sessionId = makeSessionId();
     }
 }

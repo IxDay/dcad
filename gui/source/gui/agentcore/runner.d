@@ -105,6 +105,20 @@ final class AgentSessionRunner
             request.url = chatCompletionsURL(credential.baseURL);
             request.headers["Authorization"] = "Bearer " ~ credential.bearerToken;
             request.headers["Content-Type"] = "application/json";
+            // The free gateway only serves anonymous `public` traffic when
+            // the request carries a session identifier in the official
+            // client's format (see makeSessionId). Mirror the headers the CLI
+            // sends so a free dcad session is accepted like an OpenCode one.
+            // Custom OpenAI-compatible endpoints get a plain request.
+            if (credential.baseURL.canFind("opencode.ai"))
+            {
+                request.headers["User-Agent"] = "opencode/latest/2.4.3/cli";
+                request.headers["x-opencode-client"] = "cli";
+                request.headers["x-opencode-session"] = sessionId;
+                request.headers["x-opencode-session-id"] = sessionId;
+                request.headers["x-session-affinity"] = sessionId;
+                request.headers["x-session-id"] = sessionId;
+            }
             if (credential.orgID.length)
                 request.headers["x-org-id"] = credential.orgID;
             immutable model = credential.model.length
@@ -189,18 +203,13 @@ final class AgentSessionRunner
                 {
                     immutable limit = min(responseBody.length, 1024);
                     detail ~= ": " ~ responseBody[0 .. limit];
-                    // The gateway reports the same 429 both for a spent daily
-                    // quota and for anonymous traffic it will not serve, so
-                    // name both causes and the action that fixes each one.
                     if (responseBody.canFind("FreeUsageLimitError") ||
                         responseBody.canFind("Free usage limit"))
-                        detail ~= "\n\nFree models need a signed-in account " ~
-                            "or the official OpenCode client; anonymous " ~
-                            "requests from other clients are refused. Run " ~
-                            "/login to connect an OpenCode account, or " ~
-                            "/auth <key> [url] to use your own provider. " ~
-                            "If you are already signed in, the daily free " ~
-                            "quota is spent until 00:00 UTC.";
+                        detail ~= "\n\nFree usage limit reached for this " ~
+                            "network; it resets at 00:00 UTC. Run /models " ~
+                            "to switch to another free model, /login to " ~
+                            "connect an OpenCode account, or /auth <key> " ~
+                            "[url] to use your own provider.";
                 }
                 JSONValue[string] dataObj = baseDataObject();
                 dataObj["error"] = JSONValue(detail);

@@ -16,6 +16,7 @@ import std.file : append, exists, isDir, readText, mkdirRecurse, tempDir, getcwd
 import std.path : absolutePath, baseName, buildPath;
 import std.process : environment;
 import std.conv : to;
+import std.datetime : Clock;
 import std.json : JSONType, JSONValue, parseJSON;
 import gui.agent : AgentBridge, AgentChatMessage, AgentEvent, AgentEventType,
                    AgentHistoryEntry, AgentMemoryTransport, AgentMessage,
@@ -27,7 +28,8 @@ import gui.agent : AgentBridge, AgentChatMessage, AgentEvent, AgentEventType,
                    decodeAgentEvent, freeAgentModels, isAgentStreamDone,
                    isFreeAgentModel, freeAgentModelIndex, makeChatRequest,
                    parseChatCompletionChunk,
-                   projectAgentEvent, makeSessionId, PromptHistory,
+                   projectAgentEvent, makeSessionId, isOfficialSessionId,
+                   PromptHistory,
                    promptHistoryEntries, readAgentHistory,
                    writeAgentHistorySnapshot, agentCliArgs,
                    AgentConsoleAuth, AgentTokenPoll;
@@ -616,7 +618,7 @@ int main(string[] args)
     auto transport = new AgentMemoryTransport([toolResponse, finalResponse]);
     auto runner = new AgentSessionRunner(
         transport, tools, new AgentPermissions(),
-        AgentCredential("test-key", "http://127.0.0.1:1/v1",
+        AgentCredential("test-key", "https://opencode.ai/inference/openai/v1",
                         "deepseek-v4.1-flash-free"),
         toolProject, "ses-runner");
 
@@ -637,8 +639,15 @@ int main(string[] args)
         if (event.name == "session.idle") sawIdle = true;
     }
     if (transport.calls != 2 ||
-        transport.lastRequest.url != "http://127.0.0.1:1/v1/chat/completions" ||
+        transport.lastRequest.url !=
+            "https://opencode.ai/inference/openai/v1/chat/completions" ||
         transport.lastHeaders["Authorization"] != "Bearer test-key" ||
+        transport.lastHeaders["x-opencode-client"] != "cli" ||
+        transport.lastHeaders["x-opencode-session"] != "ses-runner" ||
+        transport.lastHeaders["x-opencode-session-id"] != "ses-runner" ||
+        transport.lastHeaders["x-session-affinity"] != "ses-runner" ||
+        transport.lastHeaders["x-session-id"] != "ses-runner" ||
+        !transport.lastHeaders["User-Agent"].startsWith("opencode/") ||
         toolSuccesses != 1 || finalDeltas != 1 || !sawIdle ||
         !exists(buildPath(toolProject, "agent-note.txt")) ||
         readText(buildPath(toolProject, "agent-note.txt")) != "hello embedded")
@@ -724,8 +733,9 @@ int main(string[] args)
     bool sawQuotaHint;
     foreach (event; limitedEvents)
         if (event.name == "session.execution.failed" &&
-            event.error.canFind("Free models need a signed-in account") &&
-            event.error.canFind("/login"))
+            event.error.canFind("Free usage limit reached") &&
+            event.error.canFind("/login") &&
+            event.error.canFind("/models"))
             sawQuotaHint = true;
     if (!sawQuotaHint)
     {
@@ -1106,9 +1116,20 @@ int main(string[] args)
         return 1;
     }
 
-    immutable session = makeSessionId(project.root, 42);
+    immutable session = makeSessionId();
     immutable history = agentHistoryFilePath(project.root);
-    if (!session.startsWith("ses") ||
+    // The gateway reads the creation time from the complemented 48-bit
+    // prefix (the low 36 timestamp bits fit before the 12-bit shift), so
+    // check it decodes to roughly now, not just to 12 hex digits.
+    immutable nowMs = cast(ulong) Clock.currTime().toUnixTime() * 1000;
+    enum window = 1UL << 36;
+    immutable decodedMs =
+        ((~to!ulong(session[4 .. 16], 16)) & ((1UL << 48) - 1)) >> 12;
+    immutable epochDelta =
+        (decodedMs + window - (nowMs % window)) % window;
+    if (!isOfficialSessionId(session) ||
+        (epochDelta > 5_000 && epochDelta < window - 5_000) ||
+        isOfficialSessionId("ses_dcad_legacy") ||
         !history.startsWith(project.root) ||
         baseName(history) != "history.jsonl" ||
         agentCacheDir().startsWith(project.root))

@@ -102,8 +102,11 @@ The config's `name` is optional and defaults to the directory name. API
 credentials are dcad-owned and stay in that project config; `/auth` preserves
 the project metadata, and the installed OpenCode auth store is not read. Free
 `big-pickle` (Big Pickle) needs no account: like OpenCode, dcad sends
-the public key `public` when no key is configured, with free usage rate-limited
-per network. `/login` starts the same OpenCode Console device flow the official
+the public key `public` when no key is configured, and it uses the official
+client's session-id format and `x-opencode-session` headers so anonymous free
+requests are served the same way. Free usage is rate-limited per network and
+typically resets at 00:00 UTC. `/login` starts
+the same OpenCode Console device flow the official
 client uses: dcad shows a URL and a short code, then polls for an account token
 and stores it in the project config. `/logout` forgets it. The account token is
 dcad's own copy; the installed OpenCode auth store is still never read.

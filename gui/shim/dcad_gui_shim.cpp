@@ -560,8 +560,8 @@ extern "C" void dcad_gui_text_colored(const char* text, float r, float g, float 
 
 // Read-only, word-wrapped text that behaves like a real text field: drag to
 // select, Ctrl/Cmd+C to copy, Ctrl/Cmd+A to select all. The height is derived
-// from the wrapped layout so the widget never grows its own scrollbar; the
-// surrounding child window keeps owning scrolling.
+// from the wrapped layout, and the input's own scrollbar is collapsed to zero
+// width so a message never shows a second scrollbar inside the transcript.
 extern "C" void dcad_gui_text_selectable(const char* id, const char* text,
                                          float r, float g, float b, float a)
 {
@@ -579,9 +579,12 @@ extern "C" void dcad_gui_text_selectable(const char* id, const char* text,
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+    // InputTextMultiline hosts its text in a child window. A zero scrollbar
+    // width removes that child's scrollbar without disabling wheel scrolling,
+    // and keeps the wrap width used below identical to the widget's own.
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 0.0f);
 
-    const float wrap_width = ImMax(1.0f,
-        ImGui::GetContentRegionAvail().x - style.ScrollbarSize);
+    const float wrap_width = ImMax(1.0f, ImGui::GetContentRegionAvail().x);
     // Match InputText's own word-wrap mode (it keeps blanks) so the derived
     // height produces exactly the same number of visual lines.
     const ImVec2 text_size = ImFontCalcTextSizeEx(ctx.Font, ctx.FontSize, FLT_MAX,
@@ -599,7 +602,7 @@ extern "C" void dcad_gui_text_selectable(const char* id, const char* text,
                               size, ImGuiInputTextFlags_ReadOnly |
                                     ImGuiInputTextFlags_WordWrap |
                                     ImGuiInputTextFlags_NoHorizontalScroll);
-    ImGui::PopStyleVar(3);
+    ImGui::PopStyleVar(4);
     ImGui::PopStyleColor(3);
 }
 extern "C" void dcad_gui_overlay_text(float x, float y, const char* text,
