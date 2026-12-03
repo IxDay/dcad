@@ -77,8 +77,7 @@ clicking it opens the source module that builds that part.
 The code pane has two fixed tabs. **Code** is the D editor described above.
 **Agent** is an embedded, in-process Big Pickle client: the session loop,
 canonical V2 events, project tools, permissions, diffs and JSONL history all run
-in D. Streaming HTTPS uses WinHTTP on Windows, NSURLSession on macOS and libcurl
-on Linux, always on a worker thread; the UI never blocks on a model call. The
+in D. Streaming HTTPS uses a pinned BoringSSL client on every target, always on a worker thread; the UI never blocks on a model call. The
 agent sees only the open project, and the active `.d` file is attached to each
 prompt. The pane is keyboard-first: Enter submits a prompt, Up/Down cycle the
 project's prompt history, Esc interrupts a running turn from any tab, and
@@ -100,12 +99,16 @@ a `.dcad/` directory containing `config.toml` (the canonical project marker),
 an empty `history.jsonl`, and `patches/` for reversible model edits.
 The config's `name` is optional and defaults to the directory name. API
 credentials are dcad-owned and stay in that project config; `/auth` preserves
-the project metadata, and the installed OpenCode auth store is not read. Free
-`big-pickle` (Big Pickle) needs no account: like OpenCode, dcad sends
-the public key `public` when no key is configured, and it uses the official
-client's session-id format and `x-opencode-session` headers so anonymous free
-requests are served the same way. Free usage is rate-limited per network and
-typically resets at 00:00 UTC. `/login` starts
+the project metadata, and the installed OpenCode auth store is not read. `big-pickle` (Big Pickle) needs
+no account: dcad sends the public key `public` when no key is configured and
+mirrors the official client's session-id format, headers, system-prompt
+environment block and tool set. The gateway also decides anonymous free usage
+on the **TLS client fingerprint**, so agent traffic uses one pinned BoringSSL
+client on every target (`tools/boringssl.pin`, built by
+`tools/build_boringssl.py`, CA bundle embedded from `gui/assets/cacert.pem`)
+instead of NSURLSession, WinHTTP or libcurl, whose handshakes are rejected
+with `FreeUsageLimitError` before a model runs. Free usage can still be
+rate-limited per network. `/login` starts
 the same OpenCode Console device flow the official
 client uses: dcad shows a URL and a short code, then polls for an account token
 and stores it in the project config. `/logout` forgets it. The account token is

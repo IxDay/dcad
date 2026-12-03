@@ -15,6 +15,7 @@ import std.file : append, exists, isDir, readText, mkdirRecurse, tempDir, getcwd
                   chdir, copy, write;
 import std.path : absolutePath, baseName, buildPath;
 import std.process : environment;
+import std.string : strip;
 import std.conv : to;
 import std.datetime : Clock;
 import std.json : JSONType, JSONValue, parseJSON;
@@ -36,6 +37,7 @@ import gui.agent : AgentBridge, AgentChatMessage, AgentEvent, AgentEventType,
 import gui.agentcore.credentials : AgentCredential, AgentCredentials,
                               defaultAgentBaseURL, publicAgentAPIKey;
 import gui.agentcore.native_transport : AgentNativeTransport;
+import gui.agentcore.runner : agentSystemPrompt;
 import gui.agentcore.patches : AgentChangeRecorder, revertEventData;
 import gui.agentcore.schema : AgentFinishReason, agentBoolField, agentField,
                           agentStringField, finishReasonName,
@@ -70,6 +72,46 @@ int main(string[] args)
             writeln("first poll=", pending.kind);
         }
         return device.valid ? 0 : 1;
+    }
+
+    // Manual probe for the real free gateway through dcad's own transport;
+    // CI never sets this. It verifies the request shape (official session id
+    // plus the harness environment block) is accepted without an account.
+    if (environment.get("DCAD_LIVE_AGENT", "") == "1")
+    {
+        bool liveCancel() { return false; }
+        bool liveApprove(AgentPermissionRequest request) { return true; }
+        bool liveFailed;
+        string liveFailure;
+        string liveText;
+        void liveEmit(AgentEvent event)
+        {
+            if (event.name == "session.text.delta") liveText ~= event.delta;
+            if (event.name == "session.execution.failed")
+            {
+                liveFailed = true;
+                liveFailure = event.error;
+            }
+        }
+        auto liveTools = new AgentToolRegistry();
+        if (environment.get("DCAD_LIVE_AGENT_DUMP", "") == "1")
+        {
+            auto dumpCredential = AgentCredential();
+            writeln(makeChatRequest(dumpCredential.model,
+                [AgentChatMessage("system", agentSystemPrompt(getcwd())),
+                 AgentChatMessage("user", "Reply with exactly: pong")],
+                JSONValue(liveTools.toolSchemas)).toString());
+            return 0;
+        }
+        auto liveRunner = new AgentSessionRunner(new AgentNativeTransport(),
+            liveTools, new AgentPermissions(), AgentCredential(),
+            getcwd(), makeSessionId());
+        liveRunner.run("Reply with exactly: pong", "", &liveEmit,
+                       &liveCancel, &liveApprove);
+        writeln("live agent failed=", liveFailed,
+                " text=", liveText.strip,
+                liveFailed ? " error=" ~ liveFailure : "");
+        return liveFailed ? 1 : 0;
     }
 
     // Release CI points this at the extracted launcher payload, so the same
@@ -664,6 +706,7 @@ int main(string[] args)
     bool sawToolCallMessage;
     bool sawToolResultMessage;
     bool sawAxisConvention;
+    bool sawEnvironmentBlock;
     foreach (msg; wireMessages)
     {
         auto object = msg.object;
@@ -684,8 +727,15 @@ int main(string[] args)
             canFind(agentStringField(messageJSON, "content"), "+Z up") &&
             canFind(agentStringField(messageJSON, "content"), "+X right"))
             sawAxisConvention = true;
+        if (role == "system" &&
+            canFind(agentStringField(messageJSON, "content"), "<env>") &&
+            canFind(agentStringField(messageJSON, "content"),
+                    "Working directory:") &&
+            canFind(agentStringField(messageJSON, "content"), "</env>"))
+            sawEnvironmentBlock = true;
     }
     if (!sawToolCallMessage || !sawToolResultMessage || !sawAxisConvention ||
+        !sawEnvironmentBlock ||
         agentStringField(continuation, "model") !=
             "deepseek-v4.1-flash-free" ||
         wireTools.length == 0 ||

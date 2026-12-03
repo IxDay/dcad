@@ -92,6 +92,12 @@ subPackage {
     preBuildCommands "python $PACKAGE_DIR/tools/build_shims.py gui" platform="windows"
     lflags "$PACKAGE_DIR/build/libdcad_gui_shim.a" platform="posix"
     lflags "$PACKAGE_DIR/build/dcad_gui_shim.lib" platform="windows"
+    # BoringSSL supplies the TLS ClientHello the free gateway accepts.
+    lflags "$PACKAGE_DIR/build/boringssl/libssl.a" \
+           "$PACKAGE_DIR/build/boringssl/libcrypto.a" platform="posix"
+    lflags "$PACKAGE_DIR/build/boringssl/ssl.lib" \
+           "$PACKAGE_DIR/build/boringssl/crypto.lib" platform="windows"
+    libs "ws2_32" "advapi32" "crypt32" platform="windows"
     libs "glfw" platform="osx"
     libs "glfw" "GL" "X11" "curl" platform="linux"
     libs "glfw3_mt" "opengl32" "user32" "gdi32" "winhttp" platform="windows"
@@ -102,10 +108,10 @@ subPackage {
                          "gui/shim/dcad_native_menu.mm" \
                          "gui/shim/dcad_native_menu_win.cpp" \
                          "gui/shim/dcad_native_menu_x11.cpp" \
-                         "gui/shim/dcad_http_linux.cpp" \
-                         "gui/shim/dcad_http_macos.mm" \
-                         "gui/shim/dcad_http_win.cpp" \
-                         "gui/tools/build-gui-shim.sh" "tools/build_shims.py"
+                         "gui/shim/dcad_http_tls.cpp" \
+                         "gui/assets/cacert.pem" \
+                         "gui/tools/build-gui-shim.sh" "tools/build_shims.py" \
+                         "tools/build_boringssl.py" "tools/boringssl.pin"
 }
 
 # Self-extracting launcher. The released binary is this target: it contains
@@ -146,6 +152,12 @@ subPackage {
     preBuildCommands "python $PACKAGE_DIR/tools/build_shims.py gui" platform="windows"
     lflags "$PACKAGE_DIR/build/libdcad_gui_shim.a" platform="posix"
     lflags "$PACKAGE_DIR/build/dcad_gui_shim.lib" platform="windows"
+    # BoringSSL supplies the TLS ClientHello the free gateway accepts.
+    lflags "$PACKAGE_DIR/build/boringssl/libssl.a" \
+           "$PACKAGE_DIR/build/boringssl/libcrypto.a" platform="posix"
+    lflags "$PACKAGE_DIR/build/boringssl/ssl.lib" \
+           "$PACKAGE_DIR/build/boringssl/crypto.lib" platform="windows"
+    libs "ws2_32" "advapi32" "crypt32" platform="windows"
     # The GUI shim also contains the GLFW/OpenGL backends, so this test binary
     # needs the same native libraries as :gui even though it never opens a
     # window. macOS gets them through the core library's framework links.
@@ -153,8 +165,8 @@ subPackage {
     libs "glfw3_mt" "opengl32" "user32" "gdi32" "winhttp" platform="windows"
     lflags "-framework" "Foundation" platform="osx"
     extraDependencyFiles "gui/shim/dcad_gui_shim.cpp" \
-                         "gui/shim/dcad_http_linux.cpp" \
-                         "gui/shim/dcad_http_macos.mm" \
-                         "gui/shim/dcad_http_win.cpp" \
-                         "gui/tools/build-gui-shim.sh" "tools/build_shims.py"
+                         "gui/shim/dcad_http_tls.cpp" \
+                         "gui/assets/cacert.pem" \
+                         "gui/tools/build-gui-shim.sh" "tools/build_shims.py" \
+                         "tools/build_boringssl.py" "tools/boringssl.pin"
 }

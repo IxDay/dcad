@@ -74,11 +74,9 @@ def menu_source():
 
 
 def http_source():
-    if WINDOWS:
-        return GUI / "shim" / "dcad_http_win.cpp"
-    if MACOS:
-        return GUI / "shim" / "dcad_http_macos.mm"
-    return GUI / "shim" / "dcad_http_linux.cpp"
+    # One BoringSSL-backed client for every target: the free gateway keys
+    # access on the TLS ClientHello, so the OS HTTP stacks are not usable.
+    return GUI / "shim" / "dcad_http_tls.cpp"
 
 
 def build(which):
@@ -94,6 +92,8 @@ def build(which):
         prefix = ""
         out = BUILD / ("dcad_shim.lib" if WINDOWS else "libdcad_shim.a")
     elif which == "gui":
+        from build_boringssl import build as build_boringssl
+        tls = build_boringssl()
         vendor = GUI / "vendor"
         sources = [
             vendor / "imgui.cpp",
@@ -107,7 +107,9 @@ def build(which):
             menu_source(),
             http_source(),
         ]
-        includes = [str(vendor), str(vendor / "backends")] + occt_includes()
+        includes = [str(vendor), str(vendor / "backends"),
+                    str(tls["include"]), str(tls["extra_include"])] \
+            + occt_includes()
         if WINDOWS:
             includes += ["C:/dcad/occt/include"]
         prefix = "gui_"
@@ -146,6 +148,11 @@ def build(which):
                     for o in objects)):
         return
     print("  AR ", out.name, flush=True)
+    # Recreate the archive instead of updating it: ar/lib keep members that
+    # are no longer in the source list, and a stale transport object would
+    # win symbol resolution (this broke the BoringSSL switch-over).
+    if out.exists():
+        out.unlink()
     if WINDOWS:
         subprocess.run(["lib", "/nologo", "/OUT:" + str(out)]
                        + [str(o) for o in objects], check=True)

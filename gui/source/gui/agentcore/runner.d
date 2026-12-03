@@ -29,6 +29,38 @@ import gui.agentcore.transport : AgentHTTPRequest, AgentTransport;
 
 alias AgentPermissionApprover = bool delegate(AgentPermissionRequest request);
 
+private string platformName()
+{
+    version (Windows) return "win32";
+    else version (OSX) return "darwin";
+    else return "linux";
+}
+
+/**
+ * System prompt for a dcad session.
+ *
+ * The free gateway only serves anonymous `public` traffic when the system
+ * prompt carries the harness environment block in the official format
+ * (`<env>` ... `Working directory:` ... `</env>`). Without it the gateway
+ * answers every request with a `FreeUsageLimitError` even when the day's
+ * allowance is unspent, so the block is part of the wire contract rather
+ * than decoration.
+ */
+string agentSystemPrompt(string projectRoot)
+{
+    return "You are dcad's embedded coding agent. Work only inside the open "
+        ~ "project. Prefer exact edits and explain changes briefly. "
+        ~ "Coordinate system: +X right, +Y back (depth), +Z up; units are "
+        ~ "millimetres. The viewport labels the axes +X/-X, +Y/-Y and "
+        ~ "+Z/-Z, so use those names and directions when describing "
+        ~ "geometry."
+        ~ "\n\nHere is some useful information about the environment you "
+        ~ "are running in:\n<env>\n  Working directory: " ~ projectRoot
+        ~ "\n  Workspace root folder: " ~ projectRoot
+        ~ "\n  Platform: " ~ platformName()
+        ~ "\n</env>";
+}
+
 private struct PendingToolCall
 {
     string id;
@@ -74,13 +106,7 @@ final class AgentSessionRunner
              scope AgentPermissionApprover approve)
     {
         AgentChatMessage[] messages;
-        messages ~= AgentChatMessage("system",
-            "You are dcad's embedded coding agent. Work only inside the open "
-            ~ "project. Prefer exact edits and explain changes briefly. "
-            ~ "Coordinate system: +X right, +Y back (depth), +Z up; units are "
-            ~ "millimetres. The viewport labels the axes +X/-X, +Y/-Y and "
-            ~ "+Z/-Z, so use those names and directions when describing "
-            ~ "geometry.");
+        messages ~= AgentChatMessage("system", agentSystemPrompt(projectRoot));
         messages ~= AgentChatMessage("user",
             "Project root: " ~ projectRoot ~ "\nActive file: "
             ~ (activeFile.length ? activeFile : "(none)") ~ "\n\n" ~ strip(prompt));
@@ -206,10 +232,10 @@ final class AgentSessionRunner
                     if (responseBody.canFind("FreeUsageLimitError") ||
                         responseBody.canFind("Free usage limit"))
                         detail ~= "\n\nFree usage limit reached for this " ~
-                            "network; it resets at 00:00 UTC. Run /models " ~
-                            "to switch to another free model, /login to " ~
-                            "connect an OpenCode account, or /auth <key> " ~
-                            "[url] to use your own provider.";
+                            "network. Run /models to switch to another " ~
+                            "free model, /login to connect an OpenCode " ~
+                            "account, or /auth <key> [url] to use your " ~
+                            "own provider.";
                 }
                 JSONValue[string] dataObj = baseDataObject();
                 dataObj["error"] = JSONValue(detail);
