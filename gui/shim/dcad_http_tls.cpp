@@ -848,5 +848,4 @@ extern "C" void dcad_http_free_result(DcadHttpResult* result) {
     if (result == nullptr) return;
     std::free(result->error);
     result->error = nullptr;
-    result->status = 0;
 }

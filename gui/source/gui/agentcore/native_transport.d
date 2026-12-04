@@ -79,6 +79,7 @@ final class AgentNativeTransport : AgentTransport
                                                &cancelThunk, &context,
                                                &nativeResult);
 
+        immutable status = nativeResult.status;
         string error;
         if (nativeResult.error !is null)
             error = fromStringz(nativeResult.error).idup;
@@ -86,6 +87,6 @@ final class AgentNativeTransport : AgentTransport
 
         if (code != 0 && !error.length)
             error = "native HTTP setup failed";
-        return AgentHTTPResult(nativeResult.status, error);
+        return AgentHTTPResult(status, error);
     }
 }
