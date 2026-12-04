@@ -642,6 +642,9 @@ def macos_toolchain(stage):
     if codesign:
         for path in sorted(tool.rglob("*")):
             if path.is_file() and is_macho(path):
+                # Homebrew ships some runtime files read-only (notably
+                # ldc_rt.dso.o). Signing an unsigned Mach-O needs write access.
+                os.chmod(path, path.stat().st_mode | 0o200)
                 subprocess.run([codesign, "--force", "--sign", "-", str(path)],
                                check=True, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL)

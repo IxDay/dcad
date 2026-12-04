@@ -1,0 +1,67 @@
+# Local build tasks. CI is still the source of published assets; these tasks
+# let you iterate on the GUI (and the packaged macOS app) without pushing.
+#
+#   mise run build     incremental debug GUI build
+#   mise run run       launch the GUI from the checkout
+#   mise run test      headless agent/script smoke test
+#   mise run check     full acceptance suite used by CI
+#   mise run app       build + sign + install ~/Downloads/dcad.app
+#   mise run package   build the .app.zip without installing it
+#   mise run release   CI-equivalent release build (slow) + package
+#
+# LDC and dub are taken from PATH; pin them with mise if you want them
+# per-project, but the ldc tool does not install dub, so both are left alone.
+
+[tasks.setup]
+description = "Check local build prerequisites"
+run = """
+set -eu
+missing=0
+for tool in ldc2 dub python3 cmake clang++; do
+    if command -v "$tool" >/dev/null 2>&1; then
+        printf 'ok   %s\\n' "$tool"
+    else
+        printf 'MISS %s\\n' "$tool"
+        missing=1
+    fi
+done
+for inc in /opt/homebrew/include/opencascade /usr/local/include/opencascade \
+           /usr/include/opencascade; do
+    [ -d "$inc" ] && printf 'ok   OCCT %s\\n' "$inc" && found=1
+done
+[ "${found:-0}" = "1" ] || { echo "MISS OCCT headers (brew install opencascade)" >&2; missing=1; }
+exit "$missing"
+"""
+
+[tasks.build]
+description = "Build the GUI incrementally (debug)"
+run = "dub build :gui"
+
+[tasks.run]
+alias = "gui"
+description = "Run the GUI from the checkout"
+run = "dub run :gui"
+
+[tasks.test]
+description = "Run the headless agent/script smoke test"
+run = "dub run :script-host-smoke"
+
+[tasks.check]
+description = "Run the full acceptance suite (examples, STEP files, GUI, smoke)"
+run = "bash tests/run.sh"
+
+[tasks.app]
+description = "Build, sign and install ~/Downloads/dcad.app (macOS)"
+run = "bash tools/build_local_app.sh"
+
+[tasks.package]
+description = "Build the macOS .app.zip without installing it"
+run = "bash tools/build_local_app.sh --no-install"
+
+[tasks.release]
+description = "CI-equivalent release build (full suite + embedded payload) and package"
+run = """
+set -eu
+DCAD_BUILD_TYPE=release DCAD_EMBED_RESOURCES=1 bash tests/run.sh
+bash tools/build_local_app.sh --no-install --skip-build
+"""

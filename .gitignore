@@ -13,6 +13,7 @@
 /dcad-launcher.exe
 /dcad-script-host-smoke
 __pycache__/
+/dist/
 /table/
 /dcad-export.step
 imgui.ini

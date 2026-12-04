@@ -39,6 +39,30 @@ python3 tools/relocate_macos.py  # macOS only; resolves bundled dylibs via @rpat
 DCAD_EMBED_RESOURCES=1 dub build :gui-launcher --build=release
 ```
 
+For everyday work, `mise` wraps the common recipes (LDC and dub still come from
+`PATH`):
+
+```sh
+mise run setup     # check ldc2, dub, cmake and OCCT
+mise run build     # incremental debug GUI build
+mise run run       # launch the GUI from the checkout
+mise run test      # headless agent/script smoke test
+mise run check     # full acceptance suite (same as tests/run.sh)
+
+# Replace ~/Downloads/dcad.app with a locally built, signed bundle:
+mise run app
+mise run app --no-open   # build and install without launching
+
+mise run package   # leave dist/dcad-macos-<arch>.app.zip only
+mise run release   # CI-equivalent release build, then package
+```
+
+`mise run app` follows the release packaging path (release GUI, relocated
+rpaths, embedded resource stage, ad-hoc signature, zip, install), so a local
+build has the same bundle layout as a download. It is macOS-only; Linux and
+Windows still use `tests/run.sh`. Set `DCAD_VERSION` to change the bundle
+version (default `0.1.0-local`).
+
 For a Debian/Ubuntu Linux target:
 
 ```sh

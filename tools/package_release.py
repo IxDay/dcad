@@ -79,6 +79,12 @@ def mach_o_files(root):
 
 
 def ad_hoc_sign(codesign, path):
+    # Homebrew's compiler/runtime files can be read-only. codesign needs write
+    # access when it adds a signature to a Mach-O that has none yet.
+    try:
+        path.chmod(path.stat().st_mode | stat.S_IWUSR)
+    except OSError:
+        pass
     quiet_run([codesign, "--force", "--sign", "-", str(path)])
 
 
@@ -185,14 +191,16 @@ def main():
                         help="CFBundle version for macOS; ignored elsewhere")
     args = parser.parse_args()
 
-    if args.launcher:
-        launcher = Path(args.launcher)
-    elif args.target.startswith("dcad-windows"):
-        launcher = ROOT / "dcad-launcher.exe"
-    else:
-        launcher = ROOT / "dcad-launcher"
-    if not launcher.exists():
-        raise SystemExit("launcher not found: " + str(launcher))
+    launcher = None
+    if not args.target.startswith("dcad-macos"):
+        if args.launcher:
+            launcher = Path(args.launcher)
+        elif args.target.startswith("dcad-windows"):
+            launcher = ROOT / "dcad-launcher.exe"
+        else:
+            launcher = ROOT / "dcad-launcher"
+        if not launcher.exists():
+            raise SystemExit("launcher not found: " + str(launcher))
 
     if not args.version or not args.version[0].isdigit():
         args.version = "0.0.0"
