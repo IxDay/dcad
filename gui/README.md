@@ -98,13 +98,14 @@ Model edits are staged through those slash commands, which
 refresh the open editor after a change is applied or restored.
 Agent messages wrap to the pane width and are selectable: drag across text,
 then Ctrl/Cmd+C copies it; Ctrl/Cmd+A selects the whole message. The transcript
-follows new output and jumps to the bottom when the Agent tab opens. A compact
-activity strip above it counts the current turn's commands, subagents, edits and
-tool calls. It shows the last three calls with the last four lines of their
-output, colored by status, and auto-scrolls like a terminal while the agent
-works; **Details** expands every call from the turn. Shell output is decoded
-byte-wise and sanitized, so a command that prints non-UTF-8 bytes no longer
-fails the whole tool.
+follows new output and jumps to the bottom when the Agent tab opens. Tool calls
+are compressed to one sentence describing the action (`Reading main.d`,
+`Ran \`mise check\``), like Claude Code's collapsed transcript. A compact
+activity strip above the transcript counts the current turn's commands,
+subagents, edits and tool calls and shows the newest action. Ctrl/Cmd+O, or the
+**Details** button, expands every call with its exact input and full output and
+colors it by status; the expanded strip also tails the latest output lines. Shell output is decoded byte-wise and sanitized, so a command that
+prints non-UTF-8 bytes no longer fails the whole tool.
 
 Agent history belongs to the project: every created or bare opened project gets
 a `.dcad/` directory containing `config.toml` (the canonical project marker),

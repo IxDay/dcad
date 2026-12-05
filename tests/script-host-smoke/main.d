@@ -501,7 +501,7 @@ int main(string[] args)
                     `{"status":"completed","title":"Read file","output":"ok"}}}`,
                     transcript, agentStatus);
     if (transcript.length != 2 || transcript[1].role != AgentRole.tool ||
-        transcript[1].text != "Tool Read file (completed)\nok")
+        transcript[1].text != "Read" || transcript[1].output != "ok")
     {
         stderr.writeln("agent tool event was not displayed");
         return 1;
@@ -538,12 +538,25 @@ int main(string[] args)
     }
     auto failed = decodeAgentEvent(`{"event":"session.execution.failed",` ~
         `"data":{"sessionID":"ses1","error":{"message":"limit reached"}}}`);
+    auto toolDone = decodeAgentEvent(`{"event":"session.tool.success","data":` ~
+        `{"id":"c1","name":"read","output":"contents"}}`);
+    if (!projectAgentEvent(toolDone, canonical, canonicalStatus) ||
+        canonical.length != 2 ||
+        canonical[1].text != "Read main.d" ||
+        canonical[1].toolStatus != "completed" ||
+        canonical[1].output != "contents")
+    {
+        stderr.writeln("completed tool call was not compressed");
+        return 1;
+    }
     if (!projectAgentEvent(failed, canonical, canonicalStatus) ||
         canonical.length != 3 ||
         canonical[0].text != "Embedded agent" ||
         canonical[0].key != "a1" ||
         canonical[1].role != AgentRole.tool ||
-        canonical[1].text != "Tool read (running)" ||
+        canonical[1].text != "Read main.d" ||
+        canonical[1].tool != "read" ||
+        !canonical[1].detail.canFind(`"file":"main.d"`) ||
         canonical[2].role != AgentRole.error ||
         canonicalStatus != "Agent error")
     {

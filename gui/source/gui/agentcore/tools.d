@@ -339,7 +339,7 @@ private struct AgentShellResult
 }
 
 /// Last few non-empty lines, for the live progress tail.
-private string recentLines(string text, size_t limit = 4)
+private string recentLines(string text, size_t limit = 12)
 {
     string[] lines;
     foreach (line; text.splitLines())

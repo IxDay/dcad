@@ -14,6 +14,7 @@ module gui.agent;
 
 public import gui.agentcore.messages : AgentMessage, AgentRole;
 public import gui.agentcore.events : AgentEvent, AgentEventType,
+                                agentToolArgument, agentToolSentence,
                                 decodeAgentEvent, projectAgentEvent;
 public import gui.agentcore.history : AgentHistoryEntry, appendAgentHistory,
                                 PromptHistory, promptHistoryEntries,
@@ -688,16 +689,27 @@ bool decodeAgentLine(string line, ref AgentMessage[] messages, ref string status
         {
             auto part = jsonField(event, "part");
             auto state = jsonField(part, "state");
-            immutable name = jsonFieldText(state, "title");
-            immutable tool = name.length ? name : jsonFieldText(part, "tool");
+            immutable title = jsonFieldText(state, "title");
+            immutable rawTool = jsonFieldText(part, "tool");
+            immutable tool = rawTool.length
+                ? rawTool : (title.length ? title : "tool");
             immutable stateText = jsonFieldText(state, "status");
             auto detail = stateText == "error"
                 ? jsonFieldText(state, "error") : jsonFieldText(state, "output");
             if (!detail.length) detail = jsonText(jsonField(state, "input"));
-            auto text = "Tool " ~ (tool.length ? tool : "call");
-            if (stateText.length) text ~= " (" ~ stateText ~ ")";
-            if (detail.length) text ~= "\n" ~ truncate(detail, 1600);
-            appendMessage(messages, AgentMessage(AgentRole.tool, text));
+            immutable input = jsonField(state, "input");
+            immutable argument = agentToolArgument(tool, input);
+            auto message = AgentMessage(AgentRole.tool,
+                agentToolSentence(tool, argument,
+                                  stateText.length ? stateText : "running"));
+            message.tool = tool;
+            message.toolInput = argument;
+            message.toolStatus = stateText;
+            message.detail = input.type == JSONType.object
+                && input.object.length ? input.toString() : "";
+            if (stateText == "completed" || stateText == "error")
+                message.output = truncate(detail, 32000);
+            appendMessage(messages, message);
             status = "Agent working...";
             return true;
         }
@@ -1045,38 +1057,12 @@ final class AgentBridge
     /// The most useful argument for a tool call, short enough for one row.
     private static string activityInputSummary(AgentEvent event)
     {
-        auto input = agentField(event.data, "input");
-        string summary;
-        switch (event.toolName)
-        {
-            case "shell":
-                summary = agentStringField(input, "command");
-                break;
-            case "read":
-            case "write":
-            case "edit":
-                summary = agentStringField(input, "file");
-                if (!summary.length) summary = agentStringField(input, "path");
-                break;
-            case "glob":
-            case "grep":
-                summary = agentStringField(input, "pattern");
-                break;
-            case "subagent":
-                summary = agentStringField(input, "description");
-                if (!summary.length) summary = agentStringField(input, "prompt");
-                break;
-            default:
-                summary = agentStringField(input, "command");
-                break;
-        }
-        summary = summary.strip;
-        if (summary.length > 80) summary = summary[0 .. 77] ~ "...";
-        return summary;
+        return agentToolArgument(event.toolName,
+                                 agentField(event.data, "input"));
     }
 
     /// Last few non-empty output lines, short enough for the live tail.
-    private static string outputTail(string text, size_t limit = 4)
+    private static string outputTail(string text, size_t limit = 12)
     {
         string[] lines;
         foreach (line; text.splitLines())
@@ -1601,6 +1587,11 @@ final class AgentBridge
             entry["role"] = JSONValue(roleName(msg.role));
             entry["text"] = JSONValue(msg.text);
             if (msg.key.length) entry["key"] = JSONValue(msg.key);
+            if (msg.tool.length) entry["tool"] = JSONValue(msg.tool);
+            if (msg.toolInput.length) entry["toolInput"] = JSONValue(msg.toolInput);
+            if (msg.toolStatus.length) entry["toolStatus"] = JSONValue(msg.toolStatus);
+            if (msg.detail.length) entry["detail"] = JSONValue(msg.detail);
+            if (msg.output.length) entry["output"] = JSONValue(msg.output);
             entries.array ~= entry;
         }
         root["messages"] = entries;
@@ -1639,9 +1630,15 @@ final class AgentBridge
                     continue;
                 auto text = agentStringField(entry.data, "text");
                 if (!text.length) continue;
-                appendMessage(messages, AgentMessage(
+                auto restored = AgentMessage(
                     parseRole(agentStringField(entry.data, "role")), text,
-                    agentStringField(entry.data, "key")));
+                    agentStringField(entry.data, "key"));
+                restored.tool = agentStringField(entry.data, "tool");
+                restored.toolInput = agentStringField(entry.data, "toolInput");
+                restored.toolStatus = agentStringField(entry.data, "toolStatus");
+                restored.detail = agentStringField(entry.data, "detail");
+                restored.output = agentStringField(entry.data, "output");
+                appendMessage(messages, restored);
             }
         }
 
@@ -1662,9 +1659,15 @@ final class AgentBridge
                         {
                             auto text = jsonFieldText(entry, "text");
                             if (!text.length) continue;
-                            appendMessage(messages,
-                                AgentMessage(parseRole(jsonFieldText(entry, "role")),
-                                             text, jsonFieldText(entry, "key")));
+                            auto restored = AgentMessage(
+                                parseRole(jsonFieldText(entry, "role")),
+                                text, jsonFieldText(entry, "key"));
+                            restored.tool = jsonFieldText(entry, "tool");
+                            restored.toolInput = jsonFieldText(entry, "toolInput");
+                            restored.toolStatus = jsonFieldText(entry, "toolStatus");
+                            restored.detail = jsonFieldText(entry, "detail");
+                            restored.output = jsonFieldText(entry, "output");
+                            appendMessage(messages, restored);
                         }
                 }
                 catch (Exception)
@@ -1700,8 +1703,11 @@ final class AgentBridge
             else if (message.role == "assistant" && message.content.length)
                 messages ~= AgentMessage(AgentRole.assistant, message.content);
             else if (message.role == "tool" && message.content.length)
-                messages ~= AgentMessage(AgentRole.tool,
-                                         "Tool result\n" ~ message.content);
+            {
+                auto restored = AgentMessage(AgentRole.tool, "Tool result");
+                restored.output = message.content;
+                messages ~= restored;
+            }
         }
     }
 
@@ -1724,6 +1730,10 @@ final class AgentBridge
                                                          message.text);
                     break;
                 case AgentRole.tool:
+                    if (message.output.length)
+                        conversation ~= AgentChatMessage("tool",
+                                                         message.output);
+                    break;
                 case AgentRole.error:
                 case AgentRole.status:
                     break;

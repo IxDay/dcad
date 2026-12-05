@@ -55,6 +55,7 @@ enum int keyEnter = 525;
 enum int keyEscape = 526;
 enum int keyF5 = 568;
 enum int keyR = 555;
+enum int keyO = 560;
 enum int modCtrl = 1 << 12; // Cmd on macOS
 
 enum int mouseLeft = 0;

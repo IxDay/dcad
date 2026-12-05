@@ -9,7 +9,7 @@ module gui.agentcore.events;
 
 import std.conv : to;
 import std.json : JSONType, JSONValue, parseJSON;
-import std.string : strip;
+import std.string : indexOf, strip;
 import gui.agentcore.messages : AgentMessage, AgentRole;
 import gui.agentcore.schema : agentField, agentStringField, agentUnsignedField;
 
@@ -145,9 +145,143 @@ AgentEvent decodeAgentEvent(string line)
 
 private string truncateDetail(string text)
 {
-    enum limit = 1600;
+    enum limit = 32000;
     if (text.length <= limit) return text;
-    return text[0 .. limit] ~ "...";
+    return text[0 .. limit] ~ "\n... (truncated)";
+}
+
+/// Compact primary argument for a tool call: the command, path or pattern.
+/// This is the part that belongs in a one-line action sentence.
+string agentToolArgument(string tool, JSONValue input)
+{
+    string summary;
+    switch (tool)
+    {
+        case "shell":
+            summary = agentStringField(input, "command");
+            break;
+        case "read":
+        case "write":
+        case "edit":
+            summary = agentStringField(input, "file");
+            if (!summary.length) summary = agentStringField(input, "path");
+            break;
+        case "glob":
+        case "grep":
+            summary = agentStringField(input, "pattern");
+            break;
+        case "subagent":
+            summary = agentStringField(input, "description");
+            if (!summary.length) summary = agentStringField(input, "prompt");
+            break;
+        default:
+            foreach (field; ["command", "file", "path", "pattern", "query",
+                             "description", "prompt"])
+            {
+                summary = agentStringField(input, field);
+                if (summary.length) break;
+            }
+            break;
+    }
+
+    summary = summary.strip;
+    if (summary.length)
+    {
+        immutable newline = summary.indexOf('\n');
+        if (newline >= 0) summary = summary[0 .. newline].strip ~ " ...";
+        if (summary.length > 96) summary = summary[0 .. 93] ~ "...";
+    }
+    return summary;
+}
+
+/// One short sentence that describes what the tool is doing. The transcript
+/// shows this while collapsed; the full input and output live in `detail`.
+string agentToolSentence(string tool, string argument, string status)
+{
+    immutable running = status == "running" || status == "progress";
+    immutable failed = status == "error" || status == "failed";
+
+    string verb;
+    string object = argument;
+    switch (tool)
+    {
+        case "shell":
+            verb = running ? "Running" : failed ? "Failed" : "Ran";
+            if (object.length) object = "`" ~ object ~ "`";
+            else object = "a command";
+            break;
+        case "read":
+            verb = running ? "Reading" : failed ? "Could not read" : "Read";
+            break;
+        case "write":
+            verb = running ? "Writing" : failed ? "Could not write" : "Wrote";
+            break;
+        case "edit":
+            verb = running ? "Editing" : failed ? "Could not edit" : "Edited";
+            break;
+        case "glob":
+        case "grep":
+            verb = running ? "Searching for"
+                 : failed ? "Could not search for" : "Searched for";
+            break;
+        case "subagent":
+            verb = running ? "Starting a subagent"
+                 : failed ? "Could not start a subagent" : "Ran a subagent";
+            break;
+        default:
+            immutable name = tool.length ? tool : "tool";
+            verb = running ? "Calling" : failed ? "Could not call" : "Called";
+            if (!object.length) object = name;
+            break;
+    }
+    return object.length ? verb ~ " " ~ object : verb;
+}
+
+private string toolInputDetail(JSONValue input)
+{
+    if (input.type != JSONType.object || input.object.length == 0) return "";
+    return input.toString();
+}
+
+private void updateToolMessage(ref AgentMessage[] messages, string key,
+                               AgentEvent event, string status)
+{
+    immutable name = event.toolName.length ? event.toolName : "tool";
+    auto input = agentField(event.data, "input");
+    immutable argument = agentToolArgument(name, input);
+    immutable inputDetail = toolInputDetail(input);
+    immutable done = event.type == AgentEventType.toolSuccess ||
+                     event.type == AgentEventType.toolFailed;
+    auto output = event.detail.length ? event.detail : event.error;
+
+    foreach (ref message; messages)
+    {
+        if (message.role != AgentRole.tool || message.key != key) continue;
+        if (name.length) message.tool = name;
+        if (argument.length) message.toolInput = argument;
+        message.toolStatus = status;
+        if (event.type == AgentEventType.toolCalled)
+            message.detail = inputDetail;
+        else if (done && output.length)
+            message.output = truncateDetail(output);
+        message.text = agentToolSentence(message.tool, message.toolInput,
+                                         status);
+        return;
+    }
+
+    AgentMessage message;
+    message.role = AgentRole.tool;
+    message.key = key;
+    message.tool = name;
+    message.toolInput = argument;
+    message.toolStatus = status;
+    message.detail = inputDetail;
+    if (done && output.length)
+        message.output = truncateDetail(output);
+    message.text = agentToolSentence(name, argument, status);
+    messages ~= message;
+    if (messages.length > 500)
+        messages = messages[$ - 500 .. $].dup;
 }
 
 private void appendMessage(ref AgentMessage[] messages, AgentRole role,
@@ -156,24 +290,6 @@ private void appendMessage(ref AgentMessage[] messages, AgentRole role,
     messages ~= AgentMessage(role, text, key);
     if (messages.length > 500)
         messages = messages[$ - 500 .. $].dup;
-}
-
-private void appendToolMessage(ref AgentMessage[] messages, string key,
-                               string name, string status, string detail)
-{
-    auto text = "Tool " ~ (name.length ? name : "tool");
-    if (status.length) text ~= " (" ~ status ~ ")";
-    if (detail.length) text ~= "\n" ~ truncateDetail(detail);
-
-    foreach (ref message; messages)
-    {
-        if (message.role == AgentRole.tool && message.key == key)
-        {
-            message.text = text;
-            return;
-        }
-    }
-    appendMessage(messages, AgentRole.tool, text, key);
 }
 
 private string revertID(AgentEvent event)
@@ -221,60 +337,26 @@ bool projectAgentEvent(AgentEvent event, ref AgentMessage[] messages,
         case AgentEventType.toolInputStarted:
         case AgentEventType.toolInputDelta:
         case AgentEventType.toolInputEnded:
-        case AgentEventType.toolCalled:
         case AgentEventType.toolProgress:
+            // Streaming tool arguments and output belong to the activity
+            // strip, not the transcript. The transcript keeps one action
+            // sentence; expanded mode shows the final exact input/output.
+            return false;
+
+        case AgentEventType.toolCalled:
         case AgentEventType.toolSuccess:
         case AgentEventType.toolFailed:
             {
                 auto toolStatus = event.toolStatus;
                 if (!toolStatus.length)
-                {
-                    final switch (event.type)
-                    {
-                        case AgentEventType.toolInputStarted:
-                        case AgentEventType.toolInputDelta:
-                        case AgentEventType.toolInputEnded:
-                        case AgentEventType.toolCalled:
-                            toolStatus = "running";
-                            break;
-                        case AgentEventType.toolProgress:
-                            toolStatus = "running";
-                            break;
-                        case AgentEventType.toolSuccess:
-                            toolStatus = "completed";
-                            break;
-                        case AgentEventType.toolFailed:
-                            toolStatus = "error";
-                            break;
-                        case AgentEventType.textDelta:
-                        case AgentEventType.reasoningDelta:
-                        case AgentEventType.executionStarted:
-                        case AgentEventType.executionSucceeded:
-                        case AgentEventType.executionFailed:
-                        case AgentEventType.executionInterrupted:
-                        case AgentEventType.stepStarted:
-                        case AgentEventType.stepFirstToken:
-                        case AgentEventType.stepStreamed:
-                        case AgentEventType.stepEnded:
-                        case AgentEventType.stepFailed:
-                        case AgentEventType.permissionAsked:
-                        case AgentEventType.permissionReplied:
-                        case AgentEventType.sessionIdle:
-                        case AgentEventType.serverConnected:
-                        case AgentEventType.revertStaged:
-                        case AgentEventType.revertCleared:
-                        case AgentEventType.revertCommitted:
-                        case AgentEventType.unknown:
-                            toolStatus = "";
-                            break;
-                    }
-                }
-                auto detail = event.detail;
-                if (!detail.length) detail = event.error;
+                    toolStatus = event.type == AgentEventType.toolSuccess
+                        ? "completed"
+                        : event.type == AgentEventType.toolFailed
+                            ? "error" : "running";
                 auto key = event.toolID.length ? event.toolID : event.id;
                 if (event.parentID.length && key.length)
                     key = event.parentID ~ ":" ~ key;
-                appendToolMessage(messages, key, event.toolName, toolStatus, detail);
+                updateToolMessage(messages, key, event, toolStatus);
             }
             status = "Agent working...";
             return true;

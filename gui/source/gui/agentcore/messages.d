@@ -20,6 +20,18 @@ struct AgentMessage
     string text;
     /// Assistant part id used to coalesce streamed text deltas.
     string key;
+    /// Tool name for role == tool. Empty on messages recorded before tool
+    /// metadata was kept.
+    string tool;
+    /// Compact primary argument (command, file or pattern) for role == tool.
+    string toolInput;
+    /// Tool lifecycle state: running, completed or error.
+    string toolStatus;
+    /// Exact tool input JSON. Shown only in expanded transcript mode.
+    string detail;
+    /// Exact tool result/output. Shown only in expanded transcript mode and
+    /// replayed as the tool result when a conversation is reconstructed.
+    string output;
 }
 
 /// Stable role name used in project history JSONL.

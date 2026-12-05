@@ -13,7 +13,7 @@ import std.file : getcwd, mkdirRecurse, exists, readText, write, dirEntries,
                   SpanMode, isDir, tempDir;
 import std.path : absolutePath, buildPath, baseName, dirName, extension;
 import std.string : toStringz, fromStringz, format, splitLines, startsWith,
-                    endsWith, strip;
+                    endsWith, indexOf, strip;
 import std.algorithm.sorting : sort;
 import std.array : array;
 import std.conv : to;
@@ -23,6 +23,7 @@ import core.thread.osthread : Thread;
 import core.time : dur;
 
 import gui.agent : AgentBridge, AgentRole, PromptHistory, agentModelName,
+                   agentToolSentence,
                    defaultAgentBaseURL, freeAgentModelHelp, freeAgentModelIndex,
                    freeAgentModels, isFreeAgentModel;
 import gui.agent_commands : parseAgentCommand, agentCommandArgs,
@@ -1283,6 +1284,16 @@ void main(string[] args)
                 // every other action.
                 suppressRun = true;
 
+                // Ctrl/Cmd+O mirrors Claude Code: the transcript is compressed
+                // to one sentence per action by default, and this reveals the
+                // exact tool input and output for the current turn.
+                if (agentModelPicker < 0 &&
+                    dcad_gui_key_chord_pressed(modCtrl | keyO) != 0)
+                {
+                    showAgentActivity = !showAgentActivity;
+                    agentScrollPending = true;
+                }
+
                 if ((activeTab == 1 && previousTab != 1) || interruptedThisFrame)
                 {
                     agentPromptFocus = true;
@@ -1291,8 +1302,10 @@ void main(string[] args)
                 }
 
                 // Activity strip: a compact count of what the current turn has
-                // done plus a live tail of the most recent calls. It sits above
-                // the transcript so it stays visible while the log scrolls.
+                // done plus one sentence for the newest action. It sits above
+                // the transcript so the work stays visible while the log
+                // scrolls. Ctrl/Cmd+O (or Details) expands the exact calls and
+                // output, matching Claude Code's transcript toggle.
                 if (agent.activity.length)
                 {
                     dcad_gui_align_text_to_frame_padding();
@@ -1302,22 +1315,25 @@ void main(string[] args)
                                           0.40f, 0.40f, 0.40f, 1);
                     dcad_gui_same_line();
                     if (dcad_gui_button(
-                            (showAgentActivity ? "Hide details" : "Details")
-                            .toStringz) != 0)
+                            (showAgentActivity
+                                ? "Hide details (ctrl+o)"
+                                : "Details (ctrl+o)").toStringz) != 0)
+                    {
                         showAgentActivity = !showAgentActivity;
+                        agentScrollPending = true;
+                    }
 
-                    // Show the last few calls, each with the tail of its
-                    // output, so the pane reads like a live terminal. Details
-                    // expands the full list of this turn's calls.
+                    // Collapsed: only the newest action, as a plain sentence.
+                    // Expanded: every call from this turn with its output tail.
                     immutable total = agent.activity.length;
-                    immutable count = showAgentActivity
-                        ? total : (total < 3 ? total : 3);
+                    immutable count = showAgentActivity ? total : 1;
                     immutable first = total - count;
 
                     size_t lineCount = count;
-                    foreach (entry; agent.activity[first .. $])
-                        lineCount += entry.tail.length
-                            ? entry.tail.splitLines.length : 0;
+                    if (showAgentActivity)
+                        foreach (entry; agent.activity[first .. $])
+                            lineCount += entry.tail.length
+                                ? entry.tail.splitLines.length : 0;
 
                     float actX, actY;
                     dcad_gui_get_cursor_screen_pos(&actX, &actY);
@@ -1325,7 +1341,7 @@ void main(string[] args)
                     immutable wanted = px(18) * cast(float) lineCount + px(10);
                     immutable actH = actRoom > px(60)
                         ? (wanted < actRoom
-                            ? (wanted < px(190) ? wanted : px(190))
+                            ? (wanted < px(280) ? wanted : px(280))
                             : actRoom)
                         : px(60);
                     if (dcad_gui_begin_child("##agent-activity", 0, actH,
@@ -1333,12 +1349,14 @@ void main(string[] args)
                     {
                         foreach (entry; agent.activity[first .. $])
                         {
-                            auto header = entry.tool;
-                            if (entry.summary.length)
-                                header ~= "  " ~ entry.summary;
-                            header ~= "  [" ~ entry.status ~ "]";
+                            auto sentence = agentToolSentence(
+                                entry.tool, entry.summary, entry.status);
                             if (agent.busy && entry.status == "running")
-                                header = "> " ~ header;
+                                sentence = "> " ~ sentence;
+                            else
+                                sentence = "  " ~ sentence;
+                            if (showAgentActivity)
+                                sentence ~= "  [" ~ entry.status ~ "]";
 
                             float r = 0.42f, g = 0.42f, b = 0.42f;
                             if (entry.status == "done")
@@ -1353,8 +1371,8 @@ void main(string[] args)
                             {
                                 r = 0.76f; g = 0.62f; b = 0.28f;
                             }
-                            dcad_gui_text_colored(header.toStringz, r, g, b, 1);
-                            if (entry.tail.length)
+                            dcad_gui_text_colored(sentence.toStringz, r, g, b, 1);
+                            if (showAgentActivity && entry.tail.length)
                                 foreach (line; entry.tail.splitLines)
                                     dcad_gui_text_colored(
                                         ("  | " ~ line).toStringz,
@@ -1409,9 +1427,37 @@ void main(string[] args)
                                 r = 0.56f; g = 0.56f; b = 0.56f;
                                 break;
                         }
+
+                        // Tool calls are compressed to one sentence by
+                        // default, like Claude Code's collapsed transcript.
+                        // Ctrl/Cmd+O (or Details) reveals the exact input and
+                        // full output of every call.
+                        string line;
+                        if (msg.role == AgentRole.tool && !showAgentActivity)
+                        {
+                            auto sentence = msg.text.length
+                                ? msg.text : "Tool call";
+                            immutable newline = sentence.indexOf('\n');
+                            if (newline >= 0) sentence = sentence[0 .. newline];
+                            line = "  " ~ sentence ~ "\n";
+                        }
+                        else if (msg.role == AgentRole.tool)
+                        {
+                            auto sentence = msg.text.length
+                                ? msg.text : "Tool call";
+                            line = "  " ~ sentence ~ "\n";
+                            if (msg.detail.length)
+                                line ~= "  input: " ~ msg.detail ~ "\n";
+                            if (msg.output.length)
+                                line ~= "  output:\n" ~ msg.output ~ "\n";
+                            if (!msg.detail.length && !msg.output.length)
+                                line ~= "  (no detail recorded)\n";
+                        }
+                        else
+                            line = prefix ~ msg.text ~ "\n\n";
+
                         // Read-only inputs give each message drag-selection,
                         // Ctrl/Cmd+C and word wrap while keeping its role colour.
-                        auto line = prefix ~ msg.text ~ "\n\n";
                         dcad_gui_text_selectable(
                             format("##agent-msg-%d", cast(int) index).toStringz,
                             line.toStringz, r, g, b, 1);
