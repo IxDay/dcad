@@ -12,7 +12,8 @@ import std.stdio : stderr, writeln;
 import std.file : getcwd, mkdirRecurse, exists, readText, write, dirEntries,
                   SpanMode, isDir, tempDir;
 import std.path : absolutePath, buildPath, baseName, dirName, extension;
-import std.string : toStringz, fromStringz, format, startsWith, endsWith, strip;
+import std.string : toStringz, fromStringz, format, splitLines, startsWith,
+                    endsWith, strip;
 import std.algorithm.sorting : sort;
 import std.array : array;
 import std.conv : to;
@@ -31,6 +32,7 @@ import gui.platform : processId, nativeHandles, resourceRoot;
 import gui.project : Project, ProjectChoice, askProjectChoice,
                      chooseExistingProject, chooseProjectParent,
                      fallbackProjectRoot, newProjectRoot;
+import gui.recent_projects : recentProjects, rememberProject;
 
 import bindbc.glfw;
 import bindbc.opengl;
@@ -349,7 +351,21 @@ void main(string[] args)
             project = Project.open(getcwd());
         catch (Exception)
         {
-            // No project in the launch directory: ask below.
+            // No project in the launch directory: reopen the most recent one.
+            // This is why Finder/Start-menu launches do not show the startup
+            // chooser on every run. Missing or moved projects are skipped.
+            foreach (candidate; recentProjects())
+            {
+                try
+                {
+                    project = Project.open(candidate.path);
+                    break;
+                }
+                catch (Exception)
+                {
+                    // Keep walking the list: the path may have been deleted.
+                }
+            }
         }
     }
 
@@ -393,6 +409,19 @@ void main(string[] args)
     }
     string projectRoot = project.root;
     string currentFile = project.entry;
+
+    // Remember every project the app actually opened or created, so the next
+    // launch can reopen it before showing the chooser.
+    rememberProject(projectRoot, project.name);
+
+    // Headless startup probe: report which project a normal launch resolved
+    // (without creating a window) so startup restore can be tested.
+    immutable projectProbe = environment.get("DCAD_PROJECT_PROBE", "");
+    if (projectProbe.length)
+    {
+        write(projectProbe, projectRoot);
+        return;
+    }
 
     // The embedded Big Pickle core owns model calls and project tools. History
     // belongs to the project; credentials stay in dcad's app cache.
@@ -579,6 +608,13 @@ void main(string[] args)
     bool agentModelPickerApply;
 
     bool showAgentDiff;
+    /// Expand the per-turn tool/command/subagent summary in the Agent pane.
+    bool showAgentActivity;
+    /// Last activity revision whose live tail was scrolled to the bottom.
+    ulong agentActivityRevision;
+    /// Force one scroll-to-bottom after switching to the Agent tab, even when
+    /// the transcript has not changed since the last visit.
+    bool agentScrollPending;
 
     int currentTab;
     ulong agentRevision = agent.revision;
@@ -643,6 +679,10 @@ void main(string[] args)
             case "stop":
                 if (agent.busy) agent.stop();
                 else agent.note("Nothing running");
+                break;
+            case "new":
+                if (agent.busy) agent.note("Stop the current turn first");
+                else agent.newSession();
                 break;
             case "diff":
                 if (!agent.hasPatch) agent.note("No staged change");
@@ -990,6 +1030,7 @@ void main(string[] args)
             project = created;
             projectRoot = created.root;
             currentFile = created.entry;
+            rememberProject(created.root, created.name);
             agent.open(created.root, created.name);
             agentPrompt[] = '\0';
             agentRevision = agent.revision;
@@ -1246,6 +1287,88 @@ void main(string[] args)
                 {
                     agentPromptFocus = true;
                     agentPromptHistory.setEntries(agent.promptHistory());
+                    agentScrollPending = true;
+                }
+
+                // Activity strip: a compact count of what the current turn has
+                // done plus a live tail of the most recent calls. It sits above
+                // the transcript so it stays visible while the log scrolls.
+                if (agent.activity.length)
+                {
+                    dcad_gui_align_text_to_frame_padding();
+                    auto summary = agent.activitySummary();
+                    if (agent.busy) summary = "working - " ~ summary;
+                    dcad_gui_text_colored(("Activity: " ~ summary).toStringz,
+                                          0.40f, 0.40f, 0.40f, 1);
+                    dcad_gui_same_line();
+                    if (dcad_gui_button(
+                            (showAgentActivity ? "Hide details" : "Details")
+                            .toStringz) != 0)
+                        showAgentActivity = !showAgentActivity;
+
+                    // Show the last few calls, each with the tail of its
+                    // output, so the pane reads like a live terminal. Details
+                    // expands the full list of this turn's calls.
+                    immutable total = agent.activity.length;
+                    immutable count = showAgentActivity
+                        ? total : (total < 3 ? total : 3);
+                    immutable first = total - count;
+
+                    size_t lineCount = count;
+                    foreach (entry; agent.activity[first .. $])
+                        lineCount += entry.tail.length
+                            ? entry.tail.splitLines.length : 0;
+
+                    float actX, actY;
+                    dcad_gui_get_cursor_screen_pos(&actX, &actY);
+                    immutable actRoom = (wy + wh - px(8)) - actY - px(160);
+                    immutable wanted = px(18) * cast(float) lineCount + px(10);
+                    immutable actH = actRoom > px(60)
+                        ? (wanted < actRoom
+                            ? (wanted < px(190) ? wanted : px(190))
+                            : actRoom)
+                        : px(60);
+                    if (dcad_gui_begin_child("##agent-activity", 0, actH,
+                                             childFlagsBorders))
+                    {
+                        foreach (entry; agent.activity[first .. $])
+                        {
+                            auto header = entry.tool;
+                            if (entry.summary.length)
+                                header ~= "  " ~ entry.summary;
+                            header ~= "  [" ~ entry.status ~ "]";
+                            if (agent.busy && entry.status == "running")
+                                header = "> " ~ header;
+
+                            float r = 0.42f, g = 0.42f, b = 0.42f;
+                            if (entry.status == "done")
+                            {
+                                r = 0.34f; g = 0.55f; b = 0.38f;
+                            }
+                            else if (entry.status == "failed")
+                            {
+                                r = 0.72f; g = 0.32f; b = 0.30f;
+                            }
+                            else if (entry.status == "running")
+                            {
+                                r = 0.76f; g = 0.62f; b = 0.28f;
+                            }
+                            dcad_gui_text_colored(header.toStringz, r, g, b, 1);
+                            if (entry.tail.length)
+                                foreach (line; entry.tail.splitLines)
+                                    dcad_gui_text_colored(
+                                        ("  | " ~ line).toStringz,
+                                        0.36f, 0.36f, 0.36f, 1);
+                        }
+                        // Follow the newest output while a turn is running.
+                        if (agent.busy &&
+                            agent.activityRevision != agentActivityRevision)
+                        {
+                            dcad_gui_set_scroll_here_y(1.0f);
+                            agentActivityRevision = agent.activityRevision;
+                        }
+                    }
+                    dcad_gui_end_child();
                 }
 
                 float cursorX, cursorY;
@@ -1293,10 +1416,11 @@ void main(string[] args)
                             format("##agent-msg-%d", cast(int) index).toStringz,
                             line.toStringz, r, g, b, 1);
                     }
-                    if (agent.revision != agentRevision)
+                    if (agent.revision != agentRevision || agentScrollPending)
                     {
                         dcad_gui_set_scroll_here_y(1.0f);
                         agentRevision = agent.revision;
+                        agentScrollPending = false;
                     }
                 }
                 dcad_gui_end_child();

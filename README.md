@@ -50,12 +50,19 @@ mise run test      # headless agent/script smoke test
 mise run check     # full acceptance suite (same as tests/run.sh)
 
 # Replace ~/Downloads/dcad.app with a locally built, signed bundle:
-mise run app
-mise run app --no-open   # build and install without launching
+mise run app            # rebuild only when an input changed, then launch
+mise run open           # launch the installed app without reinstalling
+mise run app --no-open  # build and install without launching
 
 mise run package   # leave dist/dcad-macos-<arch>.app.zip only
 mise run release   # CI-equivalent release build, then package
 ```
+
+`mise run package` declares its inputs and outputs, so mise skips the expensive
+resource staging, signing and zipping when nothing changed. `mise run app`
+depends on that task but always installs and relaunches the bundle, so a cached
+build still opens the app. Pass `--force` (`mise run --force app`) to rebuild
+anyway. Inside a real run, `dub` still does its own incremental compilation.
 
 `mise run app` follows the release packaging path (release GUI, relocated
 rpaths, embedded resource stage, ad-hoc signature, zip, install), so a local

@@ -205,6 +205,10 @@ bool projectAgentEvent(AgentEvent event, ref AgentMessage[] messages,
                     ? event.assistantMessageID : "assistant";
                 if (event.type == AgentEventType.reasoningDelta)
                     key = "reasoning:" ~ key;
+                // Child-session ids can match the parent's, so keep their
+                // streamed text in its own transcript entry.
+                if (event.parentID.length)
+                    key = event.parentID ~ ":" ~ key;
                 if (messages.length && messages[$ - 1].role == AgentRole.assistant &&
                     messages[$ - 1].key == key)
                     messages[$ - 1].text ~= event.delta;
@@ -234,7 +238,7 @@ bool projectAgentEvent(AgentEvent event, ref AgentMessage[] messages,
                             toolStatus = "running";
                             break;
                         case AgentEventType.toolProgress:
-                            toolStatus = "progress";
+                            toolStatus = "running";
                             break;
                         case AgentEventType.toolSuccess:
                             toolStatus = "completed";
@@ -268,6 +272,8 @@ bool projectAgentEvent(AgentEvent event, ref AgentMessage[] messages,
                 auto detail = event.detail;
                 if (!detail.length) detail = event.error;
                 auto key = event.toolID.length ? event.toolID : event.id;
+                if (event.parentID.length && key.length)
+                    key = event.parentID ~ ":" ~ key;
                 appendToolMessage(messages, key, event.toolName, toolStatus, detail);
             }
             status = "Agent working...";

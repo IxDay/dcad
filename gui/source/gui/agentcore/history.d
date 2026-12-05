@@ -67,6 +67,15 @@ void writeAgentHistorySnapshot(string projectRoot, string sessionId,
     auto temporary = path ~ ".tmp";
 
     auto file = File(temporary, "w");
+
+    // Replace only this session's rows. Rewriting the whole file used to
+    // discard every older conversation whenever a project was reopened.
+    foreach (entry; readAgentHistory(projectRoot))
+    {
+        if (entry.session == sessionId) continue;
+        file.writeln(entry.toJSON(projectRoot).toString());
+    }
+
     foreach (message; messages)
     {
         JSONValue[string] data;

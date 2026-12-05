@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from make_crt_lib import build as build_crt_lib
-from relocate_macos import strip_development_rpaths
+from relocate_macos import remove_signature, strip_development_rpaths
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
@@ -166,6 +166,7 @@ def macos_libraries(stage):
         return False
 
     for path in copied:
+        remove_signature(path)
         subprocess.run(["install_name_tool", "-id", "@rpath/" + path.name,
                         str(path)], check=True)
         output = subprocess.run(["otool", "-L", str(path)], check=True,
@@ -332,6 +333,7 @@ def macos_finalize_plugin(path):
     """Point a precompiled plugin's OCCT imports at the payload's lib/."""
     if not MACOS or not path.is_file():
         return
+    remove_signature(path)
     output = subprocess.run(["otool", "-L", str(path)], check=True,
                             capture_output=True, text=True).stdout
     changes = []
@@ -571,6 +573,7 @@ def relocate_macho(path, lib):
     """Rewrite non-system dylib loads into the bundle's private lib/."""
     rpath = "@executable_path/../lib" if path.parent.name == "bin" \
         else "@loader_path"
+    remove_signature(path)
     if rpath not in macho_rpaths(path):
         subprocess.run(["install_name_tool", "-add_rpath", rpath, str(path)],
                        check=True)

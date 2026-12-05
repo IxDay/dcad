@@ -71,6 +71,21 @@ find "$UNPACKED" -name '._*' -delete
 # quarantined bundle at its final path.
 xattr -dr com.apple.quarantine "$NEW_APP" 2>/dev/null || true
 
+# Replacing the bundle under a running process leaves the old binary on
+# screen, so a relaunch would still show the previous build. Stop this app's
+# instances first when we are going to launch the new one. With --no-open the
+# running app is left alone and picks up the new build on its next start.
+if [ "$NO_OPEN" != "1" ] && pgrep -f "$APP_PATH/Contents/MacOS/dcad-gui" >/dev/null 2>&1; then
+    echo "Stopping running dcad"
+    pkill -f "$APP_PATH/Contents/MacOS/dcad-gui" 2>/dev/null || true
+    attempts=0
+    while pgrep -f "$APP_PATH/Contents/MacOS/dcad-gui" >/dev/null 2>&1 && [ "$attempts" -lt 20 ]; do
+        sleep 0.1
+        attempts=$((attempts + 1))
+    done
+    pkill -9 -f "$APP_PATH/Contents/MacOS/dcad-gui" 2>/dev/null || true
+fi
+
 if [ -e "$APP_PATH" ]; then
     echo "Removing old app: $APP_PATH"
     rm -rf "$APP_PATH"

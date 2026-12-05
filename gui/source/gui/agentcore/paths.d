@@ -67,3 +67,18 @@ string agentPatchesDir(string projectRoot)
 {
     return buildPath(agentHistoryDir(projectRoot), "patches");
 }
+
+/// One structured conversation file per session, under the project's `.dcad/`.
+string agentConversationsDir(string projectRoot)
+{
+    return buildPath(agentHistoryDir(projectRoot), "conversations");
+}
+
+string agentConversationPath(string projectRoot, string sessionId)
+{
+    // Session ids are generated, but never let a loaded id escape `.dcad/`.
+    char[] safe = sessionId.dup;
+    foreach (index, char value; safe)
+        if (value == '/' || value == '\\') safe[index] = '_';
+    return buildPath(agentConversationsDir(projectRoot), safe.idup ~ ".jsonl");
+}

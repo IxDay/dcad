@@ -285,6 +285,11 @@ extern "C" void dcad_gui_init(void* window, const char* glslVersion)
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    // dcad positions every pane explicitly each frame, so ImGui's layout cache
+    // is unnecessary. Disabling it also stops ImGui from writing imgui.ini into
+    // the working directory, which may be the signed .app bundle and would
+    // invalidate its code signature after the first launch.
+    io.IniFilename = nullptr;
     loadGuiFont(io);
 
     ImGui_ImplGlfw_InitForOpenGL(static_cast<GLFWwindow*>(window), true);

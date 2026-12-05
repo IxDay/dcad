@@ -5,12 +5,12 @@
  */
 module gui.agentcore.tools;
 
-import std.algorithm : sort, startsWith;
+import std.algorithm : min, sort, startsWith;
 import std.conv : to;
 import std.file : dirEntries, exists, isDir, mkdirRecurse, readText, write, SpanMode;
 import std.json : JSONType, JSONValue;
 import std.path : absolutePath, buildPath, dirName;
-import std.process : Config, executeShell;
+import std.process : Config, pipeShell, Redirect, wait;
 import std.regex : matchFirst, regex;
 import std.string : indexOf, join, splitLines, strip;
 import gui.agentcore.events : AgentEvent;
@@ -32,7 +32,8 @@ interface AgentTool
     JSONValue inputSchema();
     JSONValue execute(JSONValue input, string projectRoot,
                       bool delegate() cancelled,
-                      AgentChangeRecorder recorder = null);
+                      AgentChangeRecorder recorder = null,
+                      scope void delegate(string) progress = null);
 }
 
 private JSONValue textResult(string text, bool isError = false)
@@ -106,7 +107,8 @@ private final class AgentReadTool : AgentTool
     JSONValue inputSchema() { return simpleSchema("file", "Project-relative file path"); }
 
     JSONValue execute(JSONValue input, string projectRoot, bool delegate() cancelled,
-                      AgentChangeRecorder recorder = null)
+                      AgentChangeRecorder recorder = null,
+                      scope void delegate(string) progress = null)
     {
         if (wasCancelled(cancelled)) return textResult("cancelled", true);
         try
@@ -140,7 +142,8 @@ private final class AgentWriteTool : AgentTool
     }
 
     JSONValue execute(JSONValue input, string projectRoot, bool delegate() cancelled,
-                      AgentChangeRecorder recorder = null)
+                      AgentChangeRecorder recorder = null,
+                      scope void delegate(string) progress = null)
     {
         if (wasCancelled(cancelled)) return textResult("cancelled", true);
         try
@@ -166,7 +169,8 @@ private final class AgentEditTool : AgentTool
     }
 
     JSONValue execute(JSONValue input, string projectRoot, bool delegate() cancelled,
-                      AgentChangeRecorder recorder = null)
+                      AgentChangeRecorder recorder = null,
+                      scope void delegate(string) progress = null)
     {
         if (wasCancelled(cancelled)) return textResult("cancelled", true);
         try
@@ -194,7 +198,8 @@ private final class AgentGlobTool : AgentTool
     JSONValue inputSchema() { return simpleSchema("pattern", "Wildcard such as *.d"); }
 
     JSONValue execute(JSONValue input, string projectRoot, bool delegate() cancelled,
-                      AgentChangeRecorder recorder = null)
+                      AgentChangeRecorder recorder = null,
+                      scope void delegate(string) progress = null)
     {
         if (wasCancelled(cancelled)) return textResult("cancelled", true);
         try
@@ -227,7 +232,8 @@ private final class AgentGrepTool : AgentTool
     JSONValue inputSchema() { return simpleSchema("pattern", "Regular expression"); }
 
     JSONValue execute(JSONValue input, string projectRoot, bool delegate() cancelled,
-                      AgentChangeRecorder recorder = null)
+                      AgentChangeRecorder recorder = null,
+                      scope void delegate(string) progress = null)
     {
         if (wasCancelled(cancelled)) return textResult("cancelled", true);
         try
@@ -260,6 +266,126 @@ private final class AgentGrepTool : AgentTool
     }
 }
 
+/// Keep a command from exhausting memory while still draining its output.
+private enum size_t maxShellOutput = 256 * 1024;
+
+/// Replace invalid UTF-8 bytes with U+FFFD. A command can print arbitrary
+/// bytes (a locale-encoded error, a binary diagnostic), and `std.process`
+/// decodes its output as UTF-8, which used to abort the whole tool with
+/// "Invalid UTF-8 sequence". The tail must survive that.
+private string sanitizeOutput(const(ubyte)[] bytes)
+{
+    import std.array : appender;
+
+    auto result = appender!string;
+    size_t index;
+    while (index < bytes.length)
+    {
+        immutable b = bytes[index];
+        if (b < 0x80)
+        {
+            result.put(cast(char) b);
+            index++;
+            continue;
+        }
+
+        immutable length = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 0;
+        bool valid = length != 0 && index + length <= bytes.length;
+        uint codePoint = length ? (b & (0xFF >> (length + 1))) : 0;
+        if (valid)
+        {
+            foreach (offset; 1 .. length)
+            {
+                immutable continuation = bytes[index + offset];
+                if ((continuation & 0xC0) != 0x80)
+                {
+                    valid = false;
+                    break;
+                }
+                codePoint = (codePoint << 6) | (continuation & 0x3F);
+            }
+        }
+        if (valid)
+        {
+            // Reject overlong encodings, UTF-16 surrogates and out-of-range
+            // code points, not just truncated sequences.
+            if ((length == 2 && codePoint < 0x80) ||
+                (length == 3 && codePoint < 0x800) ||
+                (length == 4 && codePoint < 0x10000) ||
+                (codePoint >= 0xD800 && codePoint <= 0xDFFF) ||
+                codePoint > 0x10FFFF)
+                valid = false;
+        }
+
+        if (valid)
+        {
+            foreach (offset; 0 .. length)
+                result.put(cast(char) bytes[index + offset]);
+            index += length;
+        }
+        else
+        {
+            result.put("\uFFFD");
+            index++;
+        }
+    }
+    return result.data;
+}
+
+private struct AgentShellResult
+{
+    string output;
+    int status;
+}
+
+/// Last few non-empty lines, for the live progress tail.
+private string recentLines(string text, size_t limit = 4)
+{
+    string[] lines;
+    foreach (line; text.splitLines())
+    {
+        auto trimmed = line.strip;
+        if (trimmed.length) lines ~= trimmed;
+    }
+    if (lines.length > limit) lines = lines[$ - limit .. $];
+
+    string result;
+    foreach (index, line; lines)
+    {
+        if (index) result ~= "\n";
+        result ~= line.length > 160 ? line[0 .. 157] ~ "..." : line;
+    }
+    return result;
+}
+
+private AgentShellResult runShell(string command, string projectRoot,
+                                  scope void delegate(string) progress)
+{
+    auto pipes = pipeShell(command, Redirect.stdout | Redirect.stderrToStdout,
+                           null, Config.none, projectRoot);
+    ubyte[] stored;
+    string tail;
+    foreach (ubyte[] chunk; pipes.stdout.byChunk(4096))
+    {
+        if (stored.length < maxShellOutput)
+        {
+            immutable room = maxShellOutput - stored.length;
+            stored ~= chunk[0 .. min(chunk.length, room)];
+        }
+        if (progress !is null)
+        {
+            auto text = sanitizeOutput(chunk);
+            if (text.length)
+            {
+                tail = recentLines(tail ~ "\n" ~ text);
+                progress(tail);
+            }
+        }
+    }
+    immutable status = wait(pipes.pid);
+    return AgentShellResult(sanitizeOutput(stored), status);
+}
+
 private final class AgentShellTool : AgentTool
 {
     string name() { return "shell"; }
@@ -267,7 +393,8 @@ private final class AgentShellTool : AgentTool
     JSONValue inputSchema() { return simpleSchema("command", "Command line"); }
 
     JSONValue execute(JSONValue input, string projectRoot, bool delegate() cancelled,
-                      AgentChangeRecorder recorder = null)
+                      AgentChangeRecorder recorder = null,
+                      scope void delegate(string) progress = null)
     {
         if (wasCancelled(cancelled)) return textResult("cancelled", true);
         auto command = agentStringField(input, "command");
@@ -275,8 +402,7 @@ private final class AgentShellTool : AgentTool
         try
         {
             if (recorder !is null) recorder.captureAll();
-            auto result = executeShell(command, null, Config.none, size_t.max,
-                                       projectRoot);
+            auto result = runShell(command, projectRoot, progress);
             if (recorder !is null) recorder.captureMissing();
             auto text = result.output.length ? result.output : "exit " ~ result.status.to!string;
             return textResult(text, result.status != 0);
@@ -319,7 +445,8 @@ private final class AgentSubagentTool : AgentTool
     }
 
     JSONValue execute(JSONValue input, string projectRoot, bool delegate() cancelled,
-                      AgentChangeRecorder recorder = null)
+                      AgentChangeRecorder recorder = null,
+                      scope void delegate(string) progress = null)
     {
         if (wasCancelled(cancelled)) return textResult("cancelled", true);
         auto prompt = agentStringField(input, "prompt");
@@ -381,10 +508,12 @@ final class AgentToolRegistry
 
     JSONValue execute(string name, JSONValue input, string projectRoot,
                       bool delegate() cancelled,
-                      AgentChangeRecorder recorder = null)
+                      AgentChangeRecorder recorder = null,
+                      scope void delegate(string) progress = null)
     {
         if (auto tool = find(name))
-            return tool.execute(input, projectRoot, cancelled, recorder);
+            return tool.execute(input, projectRoot, cancelled, recorder,
+                                progress);
         return textResult("unknown tool: " ~ name, true);
     }
 }

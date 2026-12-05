@@ -39,6 +39,9 @@ struct AgentCredential
     long expiresAt;
     string orgID;
 
+    /// Maximum model/tool rounds per prompt. Zero keeps the runner default.
+    size_t maxSteps;
+
     bool hasKey() const @property
     {
         return bearerToken.length != 0;
@@ -106,6 +109,12 @@ final class AgentCredentials
                         case "org_id":
                             result.orgID = value;
                             break;
+                        case "max_steps":
+                            try
+                                result.maxSteps = to!size_t(value);
+                            catch (Exception)
+                                result.maxSteps = 0;
+                            break;
                         default:
                             break;
                     }
@@ -131,6 +140,14 @@ final class AgentCredentials
         if (envURL.length) result.baseURL = envURL;
         auto envModel = environment.get("DCAD_AGENT_MODEL", "");
         if (envModel.length) result.model = envModel;
+        auto envSteps = environment.get("DCAD_AGENT_MAX_STEPS", "");
+        if (envSteps.length)
+        {
+            try
+                result.maxSteps = to!size_t(envSteps);
+            catch (Exception)
+                result.maxSteps = 0;
+        }
         if (!result.apiKey.length) result.apiKey = publicAgentAPIKey;
         if (!result.baseURL.length) result.baseURL = defaultAgentBaseURL;
         if (!result.model.length) result.model = bigPickleModel;

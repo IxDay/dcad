@@ -57,8 +57,13 @@ The left sidebar shows the current project's directory with the exact file icons
 VS Code uses (its built-in Seti icon theme, extracted to PNGs). Click a disclosure
 arrow to expand or collapse folders, and click a file to load it into the editor.
 The sidebar is always visible. With no argument, dcad opens a project from the
-launch directory. If it was not launched from a project, a native modal asks
-whether to open an existing project or create a new one; no sample is opened
+launch directory. If it was not launched from a project, it reopens the most
+recent project dcad opened or created; the native modal asking whether to open
+an existing project or create a new one only appears when there is no usable
+recent project. That list lives outside the project in the platform config
+directory (`~/Library/Application Support/dcad/projects.json` on macOS,
+`%APPDATA%\dcad` on Windows, `$XDG_CONFIG_HOME/dcad` on Linux) and can be
+relocated with `DCAD_APP_STATE_DIR` for tests. No sample is opened
 implicitly. You can also pass a project directory, `.dcad/config.toml` or a `.d`
 file to `dcad-gui` on the command line. **File > New Project...** (Cmd/Ctrl+N) scaffolds
 the three-piece joint directly into the folder you choose, which becomes the
@@ -92,11 +97,26 @@ over the picker, and dcad says so instead of silently keeping the old model.
 Model edits are staged through those slash commands, which
 refresh the open editor after a change is applied or restored.
 Agent messages wrap to the pane width and are selectable: drag across text,
-then Ctrl/Cmd+C copies it; Ctrl/Cmd+A selects the whole message.
+then Ctrl/Cmd+C copies it; Ctrl/Cmd+A selects the whole message. The transcript
+follows new output and jumps to the bottom when the Agent tab opens. A compact
+activity strip above it counts the current turn's commands, subagents, edits and
+tool calls. It shows the last three calls with the last four lines of their
+output, colored by status, and auto-scrolls like a terminal while the agent
+works; **Details** expands every call from the turn. Shell output is decoded
+byte-wise and sanitized, so a command that prints non-UTF-8 bytes no longer
+fails the whole tool.
 
 Agent history belongs to the project: every created or bare opened project gets
 a `.dcad/` directory containing `config.toml` (the canonical project marker),
-an empty `history.jsonl`, and `patches/` for reversible model edits.
+`history.jsonl` for the visible transcript and prompt history,
+`conversations/<session>.jsonl` for the structured message list (including tool
+calls and results), and `patches/` for reversible model edits. The structured
+conversation is checkpointed during the turn and replayed on the next prompt,
+so the agent keeps context across turns and a stopped or interrupted turn is
+still recoverable. Each session's `history.jsonl` rows are preserved when
+another session is written. `/new` starts a fresh conversation while keeping
+the recorded ones. `max_steps` in `config.toml` or `DCAD_AGENT_MAX_STEPS` raises
+the per-prompt model/tool round budget (default 64; subagents use at most 16).
 The config's `name` is optional and defaults to the directory name. API
 credentials are dcad-owned and stay in that project config; `/auth` preserves
 the project metadata, and the installed OpenCode auth store is not read. `big-pickle` (Big Pickle) needs

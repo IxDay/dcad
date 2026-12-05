@@ -18,6 +18,9 @@ public import gui.agentcore.events : AgentEvent, AgentEventType,
 public import gui.agentcore.history : AgentHistoryEntry, appendAgentHistory,
                                 PromptHistory, promptHistoryEntries,
                                 readAgentHistory, writeAgentHistorySnapshot;
+public import gui.agentcore.conversation : agentConversationSessions,
+                                latestAgentConversationSession,
+                                readAgentConversation, writeAgentConversation;
 public import gui.agentcore.llm : AgentChatMessage, AgentCompletionChunk,
                                 AgentModelInfo, agentModelName, bigPickleModel,
                                 chatCompletionsURL, freeAgentModelHelp,
@@ -39,12 +42,14 @@ public import gui.agentcore.permissions : AgentPermissionDecision,
 public import gui.agentcore.tools : AgentSubagentRunner, AgentTool,
                                 AgentToolRegistry;
 public import gui.agentcore.runner : AgentPermissionApprover,
-                                AgentSessionRunner;
+                                AgentSessionRunner, defaultAgentMaxSteps,
+                                defaultSubagentMaxSteps;
 public import gui.agentcore.patches : AgentFileDiff, AgentPatchSet,
                                 AgentPatchStore, revertEventData;
 public import gui.agentcore.schema : AgentFinishReason, AgentModelRef,
                                 AgentPromptInput, AgentSessionInfo,
-                                AgentToolCall, AgentToolState,
+                                AgentToolCall, AgentToolState, agentField,
+                                agentStringField,
                                 normalizeFinishReason, parseAgentSessionInfo,
                                 parseAgentPromptInput;
 
@@ -58,7 +63,7 @@ import gui.agentcore.permissions : AgentPermissions;
 import gui.agentcore.runner : AgentSessionRunner;
 import gui.agentcore.tools : AgentToolRegistry;
 import gui.agentcore.transport : AgentTransport;
-import std.algorithm : startsWith;
+import std.algorithm : min, startsWith;
 import std.algorithm.searching : canFind;
 import core.sync.mutex : Mutex;
 import core.thread.osthread : Thread;
@@ -73,7 +78,7 @@ import std.random : uniform;
 import std.process : Config, Pid, Redirect, environment, pipeProcess,
                      wait, kill;
 import std.stdio : File;
-import std.string : strip;
+import std.string : splitLines, strip;
 
 /// Messages sent from the CLI reader thread to the GUI thread.
 private struct AgentPipeLine
@@ -100,6 +105,9 @@ private struct AgentCoreDone
 {
     ulong generation;
     string error;
+    /// Structured conversation after the turn, for project persistence and
+    /// replay on the next prompt.
+    AgentChatMessage[] conversation;
 }
 
 /// Device-login progress from the worker to the GUI thread.
@@ -170,10 +178,11 @@ private final class AgentChannel
             coreEvents ~= AgentCoreEvent(generation, event);
     }
 
-    void pushCoreDone(ulong generation, string error)
+    void pushCoreDone(ulong generation, string error,
+                      AgentChatMessage[] conversation = null)
     {
         synchronized (mutex)
-            coreResults ~= AgentCoreDone(generation, error);
+            coreResults ~= AgentCoreDone(generation, error, conversation);
     }
 
     void pushLogin(ulong generation, string kind, string url, string code,
@@ -258,27 +267,35 @@ private final class AgentCoreWorkerState
     AgentCredential credential;
     AgentPermissions permissions;
     string projectRoot;
+    string sessionId;
     string prompt;
     string activeFile;
     ulong generation;
     AgentChannel channel;
     AgentCancelToken token;
+    /// Prior structured conversation, replayed for multi-turn context.
+    AgentChatMessage[] history;
+    /// Updated by the runner with the conversation after this turn.
+    AgentChatMessage[] conversation;
 
     this(AgentSessionRunner runner, AgentTransport transport,
          AgentCredential credential, AgentPermissions permissions,
-         string projectRoot, string prompt, string activeFile,
-         ulong generation, AgentChannel channel, AgentCancelToken token)
+         string projectRoot, string sessionId, string prompt, string activeFile,
+         ulong generation, AgentChannel channel, AgentCancelToken token,
+         AgentChatMessage[] history = null)
     {
         this.runner = runner;
         this.transport = transport;
         this.credential = credential;
         this.permissions = permissions;
         this.projectRoot = projectRoot;
+        this.sessionId = sessionId;
         this.prompt = prompt;
         this.activeFile = activeFile;
         this.generation = generation;
         this.channel = channel;
         this.token = token;
+        this.history = history;
     }
 
     /// Child session used by the `subagent` tool. It cannot spawn further
@@ -289,23 +306,32 @@ private final class AgentCoreWorkerState
     {
         auto childID = makeSessionId();
         auto childTools = new AgentToolRegistry();
+        immutable childSteps = credential.maxSteps
+            ? min(credential.maxSteps, defaultSubagentMaxSteps)
+            : defaultSubagentMaxSteps;
         auto childRunner = new AgentSessionRunner(
             transport, childTools, permissions, credential,
-            projectRoot, childID, 4, "subagent-" ~ childID);
+            projectRoot, childID, childSteps, "subagent-" ~ childID);
 
         string answer;
         void collect(AgentEvent event)
         {
+            // Child sessions reuse ids such as "a1" and "call_1". Tag forwarded
+            // events with the child session so their transcript messages and
+            // activity rows stay separate from the parent's.
+            auto tagged = event;
+            tagged.parentID = childID;
             final switch (event.type)
             {
                 case AgentEventType.textDelta:
                     answer ~= event.delta;
-                    channel.pushEvent(generation, event);
+                    channel.pushEvent(generation, tagged);
                     break;
                 case AgentEventType.toolCalled:
+                case AgentEventType.toolProgress:
                 case AgentEventType.toolSuccess:
                 case AgentEventType.toolFailed:
-                    channel.pushEvent(generation, event);
+                    channel.pushEvent(generation, tagged);
                     break;
                 case AgentEventType.serverConnected:
                 case AgentEventType.executionStarted:
@@ -321,7 +347,6 @@ private final class AgentCoreWorkerState
                 case AgentEventType.toolInputStarted:
                 case AgentEventType.toolInputDelta:
                 case AgentEventType.toolInputEnded:
-                case AgentEventType.toolProgress:
                 case AgentEventType.permissionAsked:
                 case AgentEventType.permissionReplied:
                 case AgentEventType.sessionIdle:
@@ -332,8 +357,19 @@ private final class AgentCoreWorkerState
                     break;
             }
         }
+        AgentChatMessage[] childConversation;
         childRunner.run(task, activeFile, &collect, cancelled,
-                        delegate(AgentPermissionRequest) { return true; });
+                        delegate(AgentPermissionRequest) { return true; },
+                        null, &childConversation,
+                        delegate(AgentChatMessage[] snapshot) {
+                            try
+                                writeAgentConversation(projectRoot, childID,
+                                                       snapshot);
+                            catch (Exception) { }
+                        });
+        try
+            writeAgentConversation(projectRoot, childID, childConversation);
+        catch (Exception) { }
         return answer.length ? answer : "subagent completed without text";
     }
 
@@ -382,11 +418,22 @@ private final class AgentCoreWorkerState
                     channel.pushEvent(generation, event);
                 },
                 delegate() { return token.isCancelled(); },
-                delegate(AgentPermissionRequest) { return true; });
-            channel.pushCoreDone(generation, null);
+                delegate(AgentPermissionRequest) { return true; },
+                history, &conversation,
+                delegate(AgentChatMessage[] snapshot) {
+                    // Write from the worker so a long turn is recoverable even
+                    // if the GUI is closed before the final event arrives.
+                    try
+                        writeAgentConversation(projectRoot, sessionId, snapshot);
+                    catch (Exception)
+                    {
+                        // The final GUI-thread write below can still succeed.
+                    }
+                });
+            channel.pushCoreDone(generation, null, conversation);
         }
         catch (Exception e)
-            channel.pushCoreDone(generation, e.msg);
+            channel.pushCoreDone(generation, e.msg, conversation);
     }
 }
 
@@ -701,6 +748,19 @@ string[] agentCliArgs(string sessionId, string projectRoot, string projectName,
     return args;
 }
 
+/// One tool invocation in the current turn. The transcript shows the full
+/// conversation; this compact list answers "what did the agent actually do?"
+/// without scrolling through every message.
+struct AgentActivityEntry
+{
+    string id;
+    string tool;
+    string summary;
+    string status;
+    /// Last few non-empty output lines, for the live tail.
+    string tail;
+}
+
 /// Live bridge owned by the GUI thread.
 final class AgentBridge
 {
@@ -708,11 +768,19 @@ final class AgentBridge
     string projectRoot;
     string projectName;
     AgentMessage[] messages;
+    /// Structured, OpenAI-compatible conversation (without the system
+    /// message) replayed to the model on the next prompt.
+    AgentChatMessage[] conversation;
+    /// Tool calls made during the current prompt, in execution order.
+    AgentActivityEntry[] activity;
     bool busy;
     string status = "Agent ready";
 
     /// Incremented whenever the transcript changes, so the UI can auto-scroll.
     ulong revision;
+    /// Incremented whenever the activity strip changes, so its tail follows
+    /// the newest output without fighting the transcript's own scroll.
+    ulong activityRevision;
 
     private Pid pid;
     private bool hasPid;
@@ -878,6 +946,155 @@ final class AgentBridge
         flush();
     }
 
+    /// Compact, human-readable summary of the current turn's tool activity.
+    /// Empty before the first tool call.
+    string activitySummary() const
+    {
+        if (!activity.length) return "";
+
+        size_t commands, agents, edits;
+        foreach (entry; activity)
+        {
+            switch (entry.tool)
+            {
+                case "shell": ++commands; break;
+                case "subagent": ++agents; break;
+                case "write":
+                case "edit": ++edits; break;
+                default: break;
+            }
+        }
+
+        string result;
+        static void appendCount(ref string text, size_t count,
+                                string singular, string plural)
+        {
+            if (!count) return;
+            if (text.length) text ~= ", ";
+            text ~= to!string(count) ~ " " ~ (count == 1 ? singular : plural);
+        }
+        appendCount(result, commands, "command", "commands");
+        appendCount(result, agents, "agent", "agents");
+        appendCount(result, edits, "edit", "edits");
+        appendCount(result, activity.length, "tool", "tools");
+        return result;
+    }
+
+    /// Record tool lifecycle events for the activity summary. Called from
+    /// drain() before the event is projected into the transcript.
+    private void recordActivity(AgentEvent event)
+    {
+        switch (event.type)
+        {
+            case AgentEventType.toolCalled:
+            {
+                auto id = event.toolID.length ? event.toolID : event.id;
+                if (event.parentID.length && id.length)
+                    id = event.parentID ~ ":" ~ id;
+                foreach (entry; activity)
+                    if (id.length && entry.id == id)
+                        return;
+                AgentActivityEntry entry;
+                entry.id = id;
+                entry.tool = event.toolName.length ? event.toolName : "tool";
+                entry.summary = activityInputSummary(event);
+                entry.status = "running";
+                activity ~= entry;
+                activityRevision++;
+                break;
+            }
+            case AgentEventType.toolProgress:
+            {
+                auto id = event.toolID.length ? event.toolID : event.id;
+                if (event.parentID.length && id.length)
+                    id = event.parentID ~ ":" ~ id;
+                foreach (ref entry; activity)
+                {
+                    if (!id.length || entry.id != id) continue;
+                    entry.status = "running";
+                    // Progress carries the cumulative tail, not just a chunk.
+                    entry.tail = outputTail(event.detail);
+                    activityRevision++;
+                    break;
+                }
+                break;
+            }
+            case AgentEventType.toolSuccess:
+            case AgentEventType.toolFailed:
+            {
+                auto id = event.toolID.length ? event.toolID : event.id;
+                if (event.parentID.length && id.length)
+                    id = event.parentID ~ ":" ~ id;
+                foreach (ref entry; activity)
+                {
+                    if (!id.length || entry.id != id) continue;
+                    entry.status = event.type == AgentEventType.toolSuccess
+                        ? "done" : "failed";
+                    entry.tail = outputTail(event.detail.length
+                                            ? event.detail : event.error);
+                    activityRevision++;
+                    break;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    /// The most useful argument for a tool call, short enough for one row.
+    private static string activityInputSummary(AgentEvent event)
+    {
+        auto input = agentField(event.data, "input");
+        string summary;
+        switch (event.toolName)
+        {
+            case "shell":
+                summary = agentStringField(input, "command");
+                break;
+            case "read":
+            case "write":
+            case "edit":
+                summary = agentStringField(input, "file");
+                if (!summary.length) summary = agentStringField(input, "path");
+                break;
+            case "glob":
+            case "grep":
+                summary = agentStringField(input, "pattern");
+                break;
+            case "subagent":
+                summary = agentStringField(input, "description");
+                if (!summary.length) summary = agentStringField(input, "prompt");
+                break;
+            default:
+                summary = agentStringField(input, "command");
+                break;
+        }
+        summary = summary.strip;
+        if (summary.length > 80) summary = summary[0 .. 77] ~ "...";
+        return summary;
+    }
+
+    /// Last few non-empty output lines, short enough for the live tail.
+    private static string outputTail(string text, size_t limit = 4)
+    {
+        string[] lines;
+        foreach (line; text.splitLines())
+        {
+            auto trimmed = line.strip;
+            if (trimmed.length) lines ~= trimmed;
+        }
+        if (lines.length > limit) lines = lines[$ - limit .. $];
+
+        string result;
+        foreach (index, line; lines)
+        {
+            if (index) result ~= "\n";
+            result ~= line.length > 160 ? line[0 .. 157] ~ "..." : line;
+        }
+        return result;
+    }
+
     /// True when a model edit has an undoable project patch.
     bool hasPatch() const @property
     {
@@ -984,11 +1201,35 @@ final class AgentBridge
         close();
         projectRoot = root;
         projectName = name;
+        activity = null;
+        activityRevision++;
+        conversation = null;
         load();
         refreshPatch();
         status = messages.length ? "Ready - continue the session"
                                  : "Ready - ask the agent";
         revision++;
+    }
+
+    /// Start a fresh conversation without deleting any recorded session. An
+    /// empty conversation file becomes the newest one, so reopening the
+    /// project starts here rather than resuming the previous chat.
+    void newSession()
+    {
+        if (!projectRoot.length || busy) return;
+        flush();
+        messages = null;
+        conversation = null;
+        activity = null;
+        activityRevision++;
+        sessionId = makeSessionId();
+        status = "Ready - new session";
+        revision++;
+        try
+            writeAgentConversation(projectRoot, sessionId, null);
+        catch (Exception) { }
+        dirty = true;
+        flush();
     }
 
     /// Stop a running worker or CLI process. Safe when nothing is running.
@@ -1026,6 +1267,9 @@ final class AgentBridge
         prompt = prompt.strip();
         if (busy || !prompt.length || !projectRoot.length) return false;
 
+        // The activity strip describes this turn, not the whole session.
+        activity = null;
+        activityRevision++;
         appendMessage(messages, AgentMessage(AgentRole.user, prompt));
         revision++;
         markDirty();
@@ -1096,9 +1340,9 @@ final class AgentBridge
         immutable myGeneration = ++generation;
 
         auto state = new AgentCoreWorkerState(
-            null, transport, credential, permissions, projectRoot,
+            null, transport, credential, permissions, projectRoot, sessionId,
             promptTextForRun(activeFile), activeFile,
-            myGeneration, channel, cancelToken);
+            myGeneration, channel, cancelToken, conversation);
         auto tools = new AgentToolRegistry(
             delegate(string task, string childFile,
                      scope void delegate(AgentEvent) emit,
@@ -1107,7 +1351,8 @@ final class AgentBridge
             });
         auto runner = new AgentSessionRunner(
             transport, tools, permissions, credential,
-            projectRoot, sessionId);
+            projectRoot, sessionId,
+            credential.maxSteps ? credential.maxSteps : defaultAgentMaxSteps);
         state.runner = runner;
 
         auto worker = new Thread(&state.run);
@@ -1230,13 +1475,13 @@ final class AgentBridge
         foreach (msg; coreEvents)
         {
             if (msg.generation != generation) continue;
-            immutable before = messages.length;
-            immutable previousStatus = status;
+            recordActivity(msg.event);
+            // projectAgentEvent() returns true whenever the transcript or
+            // status changed. Text deltas grow the last message without adding
+            // a new one, so comparing message counts would miss them and the
+            // log would stop following the stream.
             if (projectAgentEvent(msg.event, messages, status))
-            {
-                if (messages.length != before || status != previousStatus)
-                    revision++;
-            }
+                revision++;
             final switch (msg.event.type)
             {
                 case AgentEventType.revertStaged:
@@ -1292,6 +1537,20 @@ final class AgentBridge
             }
             else
                 status = "Agent ready";
+
+            // Keep the structured conversation in the project even if the
+            // turn failed or was interrupted: the next prompt can continue.
+            if (msg.conversation.length)
+            {
+                conversation = msg.conversation;
+                try
+                    writeAgentConversation(projectRoot, sessionId,
+                                           conversation);
+                catch (Exception)
+                {
+                    // Best effort; the in-memory context still works.
+                }
+            }
             flush();
         }
 
@@ -1361,32 +1620,114 @@ final class AgentBridge
     private void load()
     {
         messages = null;
+        conversation = null;
         sessionId = null;
-        immutable path = agentCachePath(projectRoot);
-        if (exists(path))
+
+        // Project-owned history is the source of truth. Prefer the most
+        // recently written structured conversation, then rebuild the visible
+        // transcript from history.jsonl for that session.
+        bool structured;
+        auto latest = latestAgentConversationSession(projectRoot);
+        if (latest.length && isOfficialSessionId(latest))
         {
-            try
+            structured = true;
+            sessionId = latest;
+            conversation = readAgentConversation(projectRoot, sessionId);
+            foreach (entry; readAgentHistory(projectRoot))
             {
-                auto root = parseJSON(readText(path));
-                sessionId = jsonFieldText(root, "session");
-                auto entries = jsonField(root, "messages");
-                if (entries.type == JSONType.array)
-                    foreach (entry; entries.array)
-                    {
-                        auto text = jsonFieldText(entry, "text");
-                        if (!text.length) continue;
-                        appendMessage(messages,
-                            AgentMessage(parseRole(jsonFieldText(entry, "role")),
-                                         text, jsonFieldText(entry, "key")));
-                    }
-            }
-            catch (Exception)
-            {
-                sessionId = null;
-                messages = null;
+                if (entry.session != sessionId || entry.kind != "message")
+                    continue;
+                auto text = agentStringField(entry.data, "text");
+                if (!text.length) continue;
+                appendMessage(messages, AgentMessage(
+                    parseRole(agentStringField(entry.data, "role")), text,
+                    agentStringField(entry.data, "key")));
             }
         }
+
+        // Older projects have no structured conversation yet: keep the
+        // app-cache transcript and reconstruct a basic replay history.
+        if (!structured)
+        {
+            immutable path = agentCachePath(projectRoot);
+            if (exists(path))
+            {
+                try
+                {
+                    auto root = parseJSON(readText(path));
+                    sessionId = jsonFieldText(root, "session");
+                    auto entries = jsonField(root, "messages");
+                    if (entries.type == JSONType.array)
+                        foreach (entry; entries.array)
+                        {
+                            auto text = jsonFieldText(entry, "text");
+                            if (!text.length) continue;
+                            appendMessage(messages,
+                                AgentMessage(parseRole(jsonFieldText(entry, "role")),
+                                             text, jsonFieldText(entry, "key")));
+                        }
+                }
+                catch (Exception)
+                {
+                    sessionId = null;
+                    messages = null;
+                }
+            }
+        }
+
+        // An intentionally empty structured conversation means "new chat";
+        // do not fall back to the previous transcript just because it is empty.
+        if (structured)
+        {
+            if (!messages.length)
+                rebuildMessagesFromConversation();
+            if (!conversation.length)
+                rebuildConversation();
+        }
+
         if (!isOfficialSessionId(sessionId))
             sessionId = makeSessionId();
+    }
+
+    /// Rebuild the visible transcript when only the structured conversation
+    /// survived (for example after history.jsonl was deleted by hand).
+    private void rebuildMessagesFromConversation()
+    {
+        foreach (message; conversation)
+        {
+            if (message.role == "user")
+                messages ~= AgentMessage(AgentRole.user, message.content);
+            else if (message.role == "assistant" && message.content.length)
+                messages ~= AgentMessage(AgentRole.assistant, message.content);
+            else if (message.role == "tool" && message.content.length)
+                messages ~= AgentMessage(AgentRole.tool,
+                                         "Tool result\n" ~ message.content);
+        }
+    }
+
+    /// Best-effort replay history for transcripts recorded before structured
+    /// conversations existed. Tool output is left out because the flattened
+    /// form has no tool-call ids to pair it with.
+    private void rebuildConversation()
+    {
+        conversation = null;
+        foreach (message; messages)
+        {
+            final switch (message.role)
+            {
+                case AgentRole.user:
+                    conversation ~= AgentChatMessage("user", message.text);
+                    break;
+                case AgentRole.assistant:
+                    if (message.text.length)
+                        conversation ~= AgentChatMessage("assistant",
+                                                         message.text);
+                    break;
+                case AgentRole.tool:
+                case AgentRole.error:
+                case AgentRole.status:
+                    break;
+            }
+        }
     }
 }

@@ -5,7 +5,8 @@
 #   mise run run       launch the GUI from the checkout
 #   mise run test      headless agent/script smoke test
 #   mise run check     full acceptance suite used by CI
-#   mise run app       build + sign + install ~/Downloads/dcad.app
+#   mise run app       build (when needed), install + launch ~/Downloads/dcad.app
+#   mise run open      launch the installed app
 #   mise run package   build the .app.zip without installing it
 #   mise run release   CI-equivalent release build (slow) + package
 #
@@ -50,13 +51,33 @@ run = "dub run :script-host-smoke"
 description = "Run the full acceptance suite (examples, STEP files, GUI, smoke)"
 run = "bash tests/run.sh"
 
-[tasks.app]
-description = "Build, sign and install ~/Downloads/dcad.app (macOS)"
-run = "bash tools/build_local_app.sh"
-
+# The expensive half: compile, stage ~360 MB of toolchain, sign and zip. It is
+# skipped while its inputs and outputs are current. dub still handles
+# incremental compilation inside a real run.
 [tasks.package]
 description = "Build the macOS .app.zip without installing it"
+sources = [
+    "dub.sdl", "dub.selections.json", "mise.toml",
+    "source/**/*", "shim/**/*", "vendor/**/*",
+    "gui/source/**/*", "gui/shim/**/*", "gui/vendor/**/*",
+    "gui/assets/**/*", "gui/scripts/**/*", "gui/tools/*.sh",
+    "samples/**/*", "project-template/**/*",
+    "tools/*.py", "tools/*.sh", "tools/*.pin", "tests/**/*",
+]
+outputs = ["dist/*.app.zip"]
 run = "bash tools/build_local_app.sh --no-install"
+
+# The cheap half: always install the current zip and launch the app, even when
+# `package` was skipped. No sources/outputs here on purpose, so `mise run app`
+# relaunches the installed bundle every time.
+[tasks.app]
+description = "Build (when needed), install and launch ~/Downloads/dcad.app"
+depends = ["package"]
+run = "bash tools/install_local_app.sh"
+
+[tasks.open]
+description = "Launch the installed ~/Downloads/dcad.app"
+run = "open -n \"$HOME/Downloads/dcad.app\""
 
 [tasks.release]
 description = "CI-equivalent release build (full suite + embedded payload) and package"

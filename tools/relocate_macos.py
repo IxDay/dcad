@@ -23,6 +23,21 @@ def is_bundled(name):
     return base.startswith("libTK") or base.startswith("libglfw")
 
 
+def remove_signature(path):
+    """Drop an existing code signature before install_name_tool edits a Mach-O.
+
+    install_name_tool warns that its edits invalidate the signature. Every
+    caller here re-signs afterwards, so removing it first is exact and keeps
+    build logs free of spurious warnings.
+    """
+    codesign = shutil.which("codesign")
+    if not codesign:
+        return
+    subprocess.run([codesign, "--remove-signature", str(path)],
+                   check=False, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL)
+
+
 def strip_development_rpaths(binary):
     """Remove checkout-only fallback rpaths from a binary that will be shipped.
 
@@ -31,6 +46,7 @@ def strip_development_rpaths(binary):
     absolute paths: dyld could silently mix host OCCT with bundled OCCT, and
     the release would no longer be self-contained.
     """
+    remove_signature(binary)
     for rpath in sorted(existing_rpaths(binary)):
         if rpath.startswith(("/opt/homebrew", "/usr/local")):
             subprocess.run(["install_name_tool", "-delete_rpath", rpath,
@@ -70,6 +86,7 @@ def main():
     binary = ROOT / "dcad-gui"
     if not binary.exists():
         return
+    remove_signature(binary)
     output = subprocess.run(["otool", "-L", str(binary)], check=True,
                             capture_output=True, text=True).stdout
     for line in output.splitlines()[1:]:

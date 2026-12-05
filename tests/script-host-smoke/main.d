@@ -53,6 +53,7 @@ import gui.lsp.protocol : LspFrameReader, encodeLspMessage,
                           parseLspCompletions, parseLspDiagnostics;
 import gui.platform : processId, resourceRoot, sharedLibraryExtension;
 import gui.project : Project, newProjectRoot;
+import gui.recent_projects : recentProjects, rememberProject;
 import gui.script_host : ScriptHost;
 
 int main(string[] args)
@@ -367,6 +368,46 @@ int main(string[] args)
         return 1;
     }
 
+    // App-level project memory: the next launch reopens the most recent project
+    // instead of always showing the startup chooser.
+    immutable savedStateDir = environment.get("DCAD_APP_STATE_DIR", "");
+    immutable stateDir = buildPath(workDir, "app-state");
+    environment["DCAD_APP_STATE_DIR"] = stateDir;
+    scope(exit)
+    {
+        if (savedStateDir.length)
+            environment["DCAD_APP_STATE_DIR"] = savedStateDir;
+        else
+            environment.remove("DCAD_APP_STATE_DIR");
+    }
+    rememberProject(project.root, project.name);
+    rememberProject(plainDir, plain.name);
+    auto remembered = recentProjects();
+    if (remembered.length != 2 ||
+        remembered[0].path != absolutePath(plainDir) ||
+        remembered[0].name != "plain-project" ||
+        remembered[1].path != project.root)
+    {
+        stderr.writeln("recent-project order is wrong");
+        return 1;
+    }
+    // Re-opening moves a project to the front instead of duplicating it.
+    rememberProject(project.root, project.name);
+    remembered = recentProjects();
+    if (remembered.length != 2 || remembered[0].path != project.root)
+    {
+        stderr.writeln("recent-project deduplication failed");
+        return 1;
+    }
+    // A corrupt store degrades to an empty list, so startup falls back to the
+    // chooser rather than failing.
+    write(buildPath(stateDir, "projects.json"), "{");
+    if (recentProjects().length)
+    {
+        stderr.writeln("corrupt recent-project store was not ignored");
+        return 1;
+    }
+
     // A distinct scratch dir avoids reusing a dylib path from the first host:
     // dlopen can hand back the old image if its dlclose was not final.
     immutable projectWorkDir = buildPath(tempDir(), "dcad-project-smoke-"
@@ -630,12 +671,37 @@ int main(string[] args)
     escapeInput["file"] = JSONValue("../outside.txt");
     auto escaped = tools.execute("read", JSONValue(escapeInput), toolProject, null);
 
+    // A command may emit bytes that are not valid UTF-8 (locale-encoded
+    // diagnostics, binary output). It must not abort the tool, and the live
+    // progress callback must receive the sanitized tail. `printf` octal
+    // escapes are POSIX; the Windows shell has no equivalent here.
+    bool binaryOk = true;
+    version (Windows)
+    {
+        // The Windows shell has no POSIX printf escapes.
+    }
+    else
+    {
+        JSONValue[string] binaryInput;
+        binaryInput["command"] = JSONValue(`printf '\377\376tail line\n'`);
+        string shellProgress;
+        auto binary = tools.execute("shell", JSONValue(binaryInput), toolProject,
+                                    null, null,
+                                    delegate(string chunk) {
+                                        shellProgress ~= chunk;
+                                    });
+        binaryOk = !agentBoolField(binary, "isError") &&
+                   toolText(binary).canFind("tail line") &&
+                   shellProgress.canFind("tail line");
+    }
+
     if (agentBoolField(wrote, "isError") ||
         toolText(readBack) != "alpha beta" ||
         agentBoolField(edited, "isError") ||
         !toolText(globbed).canFind("note.txt") ||
         !toolText(grepped).canFind("note.txt:1:alpha gamma") ||
-        !agentBoolField(escaped, "isError"))
+        !agentBoolField(escaped, "isError") ||
+        !binaryOk)
     {
         stderr.writeln("embedded project tools failed");
         return 1;
@@ -668,7 +734,31 @@ int main(string[] args)
     void collect(AgentEvent event) { events ~= event; }
     bool neverCancel() { return false; }
     bool approve(AgentPermissionRequest) { return true; }
-    runner.run("write a note", "main.d", &collect, &neverCancel, &approve);
+    AgentChatMessage[][] checkpoints;
+    runner.run("write a note", "main.d", &collect, &neverCancel, &approve,
+               null, null,
+               delegate(AgentChatMessage[] conversation) {
+                   checkpoints ~= conversation.dup;
+               });
+
+    // The prompt, the tool-call round and the final answer are checkpointed
+    // during the turn, not only when the runner returns.
+    bool checkpointedToolResult;
+    if (checkpoints.length < 3)
+    {
+        stderr.writeln("runner did not checkpoint the conversation");
+        return 1;
+    }
+    foreach (message; checkpoints[$ - 1])
+        if (message.role == "tool" &&
+            message.content.canFind("wrote agent-note.txt"))
+            checkpointedToolResult = true;
+    if (!checkpointedToolResult ||
+        checkpoints[$ - 1][$ - 1].content != "Done")
+    {
+        stderr.writeln("runner checkpoint lost tool results or the answer");
+        return 1;
+    }
 
     size_t toolSuccesses;
     size_t finalDeltas;
@@ -923,6 +1013,82 @@ int main(string[] args)
         Thread.sleep(dur!"msecs"(1));
     }
     refreshBridge.drain();
+    // The Agent pane's activity strip counts the current turn's tool calls so
+    // commands/agents are visible without reading the whole transcript.
+    if (refreshBridge.activity.length != 1 ||
+        refreshBridge.activity[0].tool != "write" ||
+        refreshBridge.activity[0].status != "done" ||
+        refreshBridge.activity[0].summary != "edit.txt" ||
+        refreshBridge.activitySummary() != "1 edit, 1 tool")
+    {
+        stderr.writeln("agent activity summary failed: ",
+                       refreshBridge.activitySummary());
+        return 1;
+    }
+
+    // The structured conversation is recorded inside the project, including
+    // tool calls and results, and reloads without the app cache.
+    immutable conversationPath = buildPath(refreshProject, ".dcad",
+        "conversations", refreshBridge.sessionId ~ ".jsonl");
+    if (!exists(conversationPath) || refreshBridge.conversation.length < 4)
+    {
+        stderr.writeln("structured conversation was not recorded in .dcad");
+        return 1;
+    }
+    auto reloadedBridge = new AgentBridge();
+    scope(exit) reloadedBridge.close();
+    reloadedBridge.open(refreshProject, "refresh-project");
+    if (reloadedBridge.sessionId != refreshBridge.sessionId ||
+        reloadedBridge.conversation.length != refreshBridge.conversation.length ||
+        reloadedBridge.messages.length == 0)
+    {
+        stderr.writeln("structured conversation was not reloaded from .dcad");
+        return 1;
+    }
+
+    // A follow-up prompt replays the prior turn so the model keeps context.
+    auto followTransport = new AgentMemoryTransport([finalResponse]);
+    refreshBridge.useEmbedded(followTransport);
+    if (!refreshBridge.send("what changed?", "edit.txt")) return 1;
+    foreach (_; 0 .. 2000)
+    {
+        if (!refreshBridge.busy) break;
+        refreshBridge.drain();
+        Thread.sleep(dur!"msecs"(1));
+    }
+    refreshBridge.drain();
+    auto followBody = parseJSON(followTransport.lastRequest.body);
+    bool sawPriorPrompt;
+    bool sawPriorAnswer;
+    foreach (message; followBody.object["messages"].array)
+    {
+        auto text = agentStringField(message, "content");
+        if (text.canFind("edit the open file")) sawPriorPrompt = true;
+        if (text.canFind("Done")) sawPriorAnswer = true;
+    }
+    if (!sawPriorPrompt || !sawPriorAnswer)
+    {
+        stderr.writeln("follow-up prompt did not replay the conversation");
+        return 1;
+    }
+
+    // /new starts an empty conversation and records it as the newest one, so
+    // reopening the project does not silently resume the old chat.
+    auto freshBridge = new AgentBridge();
+    scope(exit) freshBridge.close();
+    freshBridge.open(refreshProject, "refresh-project");
+    immutable previousSession = freshBridge.sessionId;
+    freshBridge.newSession();
+    if (freshBridge.sessionId == previousSession ||
+        freshBridge.messages.length != 0 ||
+        freshBridge.conversation.length != 0 ||
+        !exists(buildPath(refreshProject, ".dcad", "conversations",
+                          freshBridge.sessionId ~ ".jsonl")))
+    {
+        stderr.writeln("/new did not start a fresh conversation");
+        return 1;
+    }
+
     auto refreshFiles = refreshBridge.patchFiles();
     auto refreshDiff = refreshBridge.patchDiff();
     if (refreshBridge.busy || !refreshBridge.hasPatch ||
@@ -1163,6 +1329,37 @@ int main(string[] args)
         mirrored[0].data.object["text"].str != "mirrored")
     {
         stderr.writeln("legacy transcript was not mirrored to project history");
+        return 1;
+    }
+
+    // Rewriting one session must not erase another session's recorded
+    // conversation, and a new empty session must leave the old one intact.
+    writeAgentHistorySnapshot(mirrorProject, "ses-other",
+                              [AgentMessage(AgentRole.user, "other", "")]);
+    writeAgentHistorySnapshot(mirrorProject, "ses-mirror",
+                              [AgentMessage(AgentRole.user, "mirrored2", "")]);
+    writeAgentHistorySnapshot(mirrorProject, "ses-empty", null);
+    auto merged = readAgentHistory(mirrorProject);
+    bool keptOther;
+    bool keptMirror;
+    foreach (entry; merged)
+    {
+        if (entry.session == "ses-other" &&
+            entry.data.object["text"].str == "other")
+            keptOther = true;
+        if (entry.session == "ses-mirror" &&
+            entry.data.object["text"].str == "mirrored2")
+            keptMirror = true;
+        if (entry.session == "ses-mirror" &&
+            entry.data.object["text"].str == "mirrored")
+        {
+            stderr.writeln("history snapshot did not replace the old session");
+            return 1;
+        }
+    }
+    if (!keptOther || !keptMirror || merged.length != 2)
+    {
+        stderr.writeln("history snapshot discarded another session");
         return 1;
     }
 

@@ -61,6 +61,16 @@ string agentSystemPrompt(string projectRoot)
         ~ "\n</env>";
 }
 
+/// A real task can easily exceed eight model/tool rounds (read a few files,
+/// inspect output, edit, verify). This is a safety net against a runaway loop,
+/// not a small budget; `max_steps` in `.dcad/config.toml` or
+/// `DCAD_AGENT_MAX_STEPS` can raise it further.
+enum size_t defaultAgentMaxSteps = 64;
+
+/// Child sessions are deliberately bounded, but four rounds was too tight for
+/// anything that needs to inspect more than one file.
+enum size_t defaultSubagentMaxSteps = 16;
+
 private struct PendingToolCall
 {
     string id;
@@ -81,7 +91,8 @@ final class AgentSessionRunner
 
     this(AgentTransport transport, AgentToolRegistry tools,
          AgentPermissions permissions, AgentCredential credential,
-         string projectRoot, string sessionId, size_t maxSteps = 8,
+         string projectRoot, string sessionId,
+         size_t maxSteps = defaultAgentMaxSteps,
          string assistantID = "a1")
     {
         this.transport = transport;
@@ -100,16 +111,43 @@ final class AgentSessionRunner
         credential = value;
     }
 
+    /// Run one prompt. `history` is the prior structured conversation (without
+    /// the system message); when supplied it is replayed so the model keeps
+    /// context across turns. `conversationOut` receives the full conversation
+    /// (again without the system message) for persistence.
     void run(string prompt, string activeFile,
              scope void delegate(AgentEvent) emit,
              scope bool delegate() cancelled,
-             scope AgentPermissionApprover approve)
+             scope AgentPermissionApprover approve,
+             AgentChatMessage[] history = null,
+             AgentChatMessage[]* conversationOut = null,
+             scope void delegate(AgentChatMessage[]) checkpoint = null)
     {
         AgentChatMessage[] messages;
         messages ~= AgentChatMessage("system", agentSystemPrompt(projectRoot));
+        if (history.length) messages ~= history;
         messages ~= AgentChatMessage("user",
             "Project root: " ~ projectRoot ~ "\nActive file: "
             ~ (activeFile.length ? activeFile : "(none)") ~ "\n\n" ~ strip(prompt));
+
+        void saveCheckpoint()
+        {
+            if (checkpoint !is null)
+                checkpoint(messages.length > 1 ? messages[1 .. $].dup : null);
+        }
+
+        // Persist the prompt and each completed tool round. Waiting for the
+        // final step loses the whole conversation when a turn is stopped,
+        // crashes, or is still running when the app quits.
+        saveCheckpoint();
+
+        scope(exit)
+        {
+            if (conversationOut !is null)
+                *conversationOut = messages.length > 1
+                    ? messages[1 .. $].dup : null;
+            saveCheckpoint();
+        }
 
         auto finish = AgentFinishReason.unknown;
         auto changes = new AgentChangeRecorder(projectRoot);
@@ -253,12 +291,14 @@ final class AgentSessionRunner
             {
                 messages ~= AgentChatMessage("assistant", accumulated, "",
                                              encodedCalls, accumulatedReasoning);
+                saveCheckpoint();
             }
 
             if (finish == AgentFinishReason.toolCalls && pendingCalls.length)
             {
                 executeCalls(pendingCalls, messages, emit, &isCancelled, approve,
                              changes);
+                saveCheckpoint();
                 finish = AgentFinishReason.unknown;
                 continue;
             }
@@ -285,7 +325,9 @@ final class AgentSessionRunner
         {
             stageChanges(changes, emit);
             JSONValue[string] dataObj = baseDataObject();
-            dataObj["error"] = JSONValue("agent step limit reached");
+            dataObj["error"] = JSONValue(format(
+                "agent stopped after %d steps; send 'continue' to keep going",
+                maxSteps));
             emit(event("session.step.failed", JSONValue(dataObj)));
             emit(event("session.execution.failed", JSONValue(dataObj)));
         }
@@ -412,7 +454,16 @@ final class AgentSessionRunner
             JSONValue result;
             if (allowed && !decision.denied())
                 result = tools.execute(call.name, parsedInput, projectRoot,
-                                       cancelled, changes);
+                                       cancelled, changes,
+                                       delegate(string chunk)
+                                       {
+                                           auto progress = baseDataObject();
+                                           progress["id"] = JSONValue(call.id);
+                                           progress["name"] = JSONValue(call.name);
+                                           progress["output"] = JSONValue(chunk);
+                                           emit(event("session.tool.progress",
+                                                      JSONValue(progress)));
+                                       });
             else
             {
                 JSONValue[string] content;
