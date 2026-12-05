@@ -1,9 +1,8 @@
 /**
  * Flat C ABI for dcad's native streaming HTTP transport.
  *
- * The implementations live in gui/shim/ and are selected at shim build time:
- * WinHTTP on Windows, NSURLSession on macOS and libcurl on Linux. Chunk bytes
- * are borrowed and valid only for the duration of the callback.
+ * The single implementation lives in gui/shim/dcad_http_tls.cpp (BoringSSL).
+ * Chunk bytes are borrowed and valid only for the duration of the callback.
  */
 module gui.agentcore.native_http;
 

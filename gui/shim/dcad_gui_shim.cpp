@@ -646,9 +646,9 @@ extern "C" void dcad_gui_text_shimmer(const char* text, float r, float g, float 
     drawShimmerText(font, size, start, text, width, r, g, b, peak, a, elapsed);
 }
 
-// The compact live-thinking heading: a spinning ring of dots with a fading
-// trail, then the shimmering label. OpenCode's desktop UI uses the same soft
-// radar motion while the model thinks.
+// OpenCode's Soft Radar: a 5x5 grid whose lit head sweeps clockwise around
+// each square ring with a fading trail, while the centre dot stays lit. Drawn
+// in the warning amber the TUI uses for its thinking spinner.
 extern "C" void dcad_gui_thinking_heading(const char* text, float r, float g,
                                           float b, float peak, float a,
                                           float elapsed)
@@ -661,7 +661,7 @@ extern "C" void dcad_gui_thinking_heading(const char* text, float r, float g,
     const ImVec2 extent = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
     const float textWidth = extent.x > 0.0f ? extent.x : 0.0f;
     const float spinner = size;
-    const float gap = size * 0.45f;
+    const float gap = size * 0.5f;
     const float height = extent.y > 0.0f ? extent.y : size;
 
     // Reserve the spinner and the label as one item so the transcript lays
@@ -671,31 +671,124 @@ extern "C" void dcad_gui_thinking_heading(const char* text, float r, float g,
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const ImVec2 center(start.x + spinner * 0.5f,
                         start.y + height * 0.5f);
-    const float radius = size * 0.34f;
-    const float dot = ImMax(1.0f, size * 0.075f);
-    const int dots = 8;
-    float head = elapsed / 0.8f;
-    head -= std::floor(head);
-    head *= dots;
-    for (int index = 0; index < dots; ++index)
+    // 5 dots over the 16-unit viewBox: 3-unit pitch, 2-unit dots.
+    const float pitch = spinner * 3.0f / 16.0f;
+    const float half = spinner / 16.0f;
+    const float rounding = half * 0.48f;
+
+    // One loop every 1.8 s, like the radar's baked frames.
+    float phase = elapsed / 1.8f;
+    phase -= std::floor(phase);
+
+    const float dim = 0.2f;
+    for (int gy = -2; gy <= 2; ++gy)
     {
-        // 0 at the head, growing backwards along the trailing dots.
-        float distance = std::fmod(head - index + dots * 2.0f, (float) dots);
-        const float level = 1.0f - distance / dots;
-        const float angle = (float) index / dots * 6.2831853f - 1.5707963f;
-        const ImVec2 pos(center.x + std::cos(angle) * radius,
-                         center.y + std::sin(angle) * radius);
-        const ImU32 color = ImGui::GetColorU32(ImVec4(
-            r + (peak - r) * level,
-            g + (peak - g) * level,
-            b + (peak - b) * level,
-            a * (0.22f + 0.78f * level)));
-        draw->AddCircleFilled(pos, dot, color, 8);
+        for (int gx = -2; gx <= 2; ++gx)
+        {
+            float level;
+            if (gx == 0 && gy == 0)
+            {
+                level = 0.55f; // the centre dot never animates
+            }
+            else
+            {
+                // Clockwise from 12 o'clock.
+                float at = std::atan2((float) gx, -(float) gy) / 6.2831853f;
+                at -= std::floor(at);
+                float behind = phase - at;
+                behind -= std::floor(behind);
+                const float trail = 0.48f;
+                if (behind < 0.035f)
+                    level = 1.0f;
+                else if (behind < trail)
+                    level = 0.55f * smoothStep01(1.0f - (behind - 0.035f) / (trail - 0.035f));
+                else
+                    level = 0.0f;
+            }
+
+            const float opacity = a * (dim + (1.0f - dim) * level);
+            const ImU32 color = ImGui::GetColorU32(
+                ImVec4(0.96f, 0.62f, 0.04f, opacity));
+            const ImVec2 pos(center.x + gx * pitch, center.y + gy * pitch);
+            draw->AddRectFilled(ImVec2(pos.x - half, pos.y - half),
+                                ImVec2(pos.x + half, pos.y + half),
+                                color, rounding);
+        }
     }
 
     drawShimmerText(font, size,
                     ImVec2(start.x + spinner + gap, start.y),
                     text, textWidth, r, g, b, peak, a, elapsed);
+}
+
+// Trim a single tail line to the available width, marking the cut with dots.
+static std::string fitTailLine(ImFont* font, float size, float maxWidth,
+                               const std::string& text)
+{
+    if (font->CalcTextSizeA(size, FLT_MAX, 0.0f, text.c_str()).x <= maxWidth)
+        return text;
+
+    const float suffixWidth =
+        font->CalcTextSizeA(size, FLT_MAX, 0.0f, "...").x;
+    std::string result = text;
+    while (!result.empty())
+    {
+        result.pop_back();
+        // Never leave half of a UTF-8 sequence behind.
+        while (!result.empty() &&
+               (static_cast<unsigned char>(result.back()) & 0xC0) == 0x80)
+            result.pop_back();
+        if (font->CalcTextSizeA(size, FLT_MAX, 0.0f, result.c_str()).x +
+                suffixWidth <= maxWidth)
+            break;
+    }
+    return result + "...";
+}
+
+// A fixed-height tail of the live thought: exactly `lineCount` text lines,
+// newest at the bottom, each trimmed to one line. The reserved height never
+// changes, so the transcript does not jump while the model streams.
+extern "C" void dcad_gui_text_tail(const char* text, int lineCount, float r,
+                                   float g, float b, float a)
+{
+    if (text == NULL) text = "";
+    if (lineCount < 1) lineCount = 1;
+
+    ImFont* font = ImGui::GetFont();
+    const float size = ImGui::GetFontSize();
+    const float lineHeight = ImGui::GetTextLineHeight();
+    const float width = ImMax(1.0f, ImGui::GetContentRegionAvail().x);
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+
+    ImGui::Dummy(ImVec2(width, lineHeight * lineCount));
+
+    // Keep at most the newest `lineCount` non-empty lines.
+    std::vector<std::string> lines;
+    const char* cursor = text;
+    while (*cursor)
+    {
+        const char* end = std::strchr(cursor, '\n');
+        std::string line = end ? std::string(cursor, end) : std::string(cursor);
+        if (!line.empty())
+        {
+            lines.push_back(line);
+            if ((int) lines.size() > lineCount) lines.erase(lines.begin());
+        }
+        if (!end) break;
+        cursor = end + 1;
+    }
+
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const float firstY = start.y + lineHeight * (lineCount - (int) lines.size());
+    for (int index = 0; index < (int) lines.size(); ++index)
+    {
+        const std::string fitted =
+            fitTailLine(font, size, width, lines[(size_t) index]);
+        draw->AddText(font, size,
+                      ImVec2(start.x, firstY + lineHeight * (float) index),
+                      ImGui::GetColorU32(ImVec4(r, g, b, a)),
+                      fitted.c_str());
+    }
 }
 
 // Read-only, word-wrapped text that behaves like a real text field: drag to

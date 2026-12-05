@@ -99,8 +99,8 @@ subPackage {
            "$PACKAGE_DIR/build/boringssl/crypto.lib" platform="windows"
     libs "ws2_32" "advapi32" "crypt32" platform="windows"
     libs "glfw" platform="osx"
-    libs "glfw" "GL" "X11" "curl" platform="linux"
-    libs "glfw3_mt" "opengl32" "user32" "gdi32" "winhttp" platform="windows"
+    libs "glfw" "GL" "X11" platform="linux"
+    libs "glfw3_mt" "opengl32" "user32" "gdi32" platform="windows"
     lflags "-L/opt/homebrew/lib" platform="osx"
     lflags "-framework" "OpenGL" platform="osx"
     lflags "-framework" "Cocoa" platform="osx"
@@ -161,8 +161,8 @@ subPackage {
     # The GUI shim also contains the GLFW/OpenGL backends, so this test binary
     # needs the same native libraries as :gui even though it never opens a
     # window. macOS gets them through the core library's framework links.
-    libs "glfw" "GL" "X11" "Xrandr" "Xinerama" "Xcursor" "Xi" "curl" platform="linux"
-    libs "glfw3_mt" "opengl32" "user32" "gdi32" "winhttp" platform="windows"
+    libs "glfw" "GL" "X11" "Xrandr" "Xinerama" "Xcursor" "Xi" platform="linux"
+    libs "glfw3_mt" "opengl32" "user32" "gdi32" platform="windows"
     lflags "-framework" "Foundation" platform="osx"
     extraDependencyFiles "gui/shim/dcad_gui_shim.cpp" \
                          "gui/shim/dcad_http_tls.cpp" \

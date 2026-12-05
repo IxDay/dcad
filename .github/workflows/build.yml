@@ -90,7 +90,7 @@ jobs:
             libocct-modeling-algorithms-dev libocct-data-exchange-dev \
             libocct-ocaf-dev libglfw3-dev libgl1-mesa-dev \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
-            libcurl4-openssl-dev g++
+            g++
 
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
