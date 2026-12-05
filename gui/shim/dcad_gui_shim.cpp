@@ -962,6 +962,14 @@ extern "C" int dcad_gui_key_chord_pressed(int keyChord)
 {
     return ImGui::IsKeyChordPressed(static_cast<ImGuiKeyChord>(keyChord)) ? 1 : 0;
 }
+extern "C" void dcad_gui_push_borderless_window()
+{
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+}
+extern "C" void dcad_gui_pop_style_var(void)
+{
+    ImGui::PopStyleVar();
+}
 extern "C" int dcad_gui_is_key_pressed(int key)
 {
     return ImGui::IsKeyPressed(static_cast<ImGuiKey>(key), false) ? 1 : 0;

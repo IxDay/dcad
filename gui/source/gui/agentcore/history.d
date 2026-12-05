@@ -87,6 +87,7 @@ void writeAgentHistorySnapshot(string projectRoot, string sessionId,
         if (message.toolStatus.length) data["toolStatus"] = JSONValue(message.toolStatus);
         if (message.detail.length) data["detail"] = JSONValue(message.detail);
         if (message.output.length) data["output"] = JSONValue(message.output);
+        if (message.reasoning) data["reasoning"] = JSONValue(true);
         auto entry = AgentHistoryEntry("", sessionId, "", "message", JSONValue(data));
         file.writeln(entry.toJSON(projectRoot).toString());
     }

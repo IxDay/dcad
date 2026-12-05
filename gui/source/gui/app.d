@@ -945,8 +945,8 @@ void main(string[] args)
         scope (exit) if (loader.isRunning) loader.join(false);
 
         immutable started = glfwGetTime();
-        enum int loadingFlags = windowFlagsNoResize | windowFlagsNoMove |
-                                windowFlagsNoSavedSettings |
+        enum int loadingFlags = windowFlagsNoTitleBar | windowFlagsNoResize |
+                                windowFlagsNoMove | windowFlagsNoSavedSettings |
                                 windowFlagsNoDocking;
         while (loader.isRunning)
         {
@@ -968,6 +968,9 @@ void main(string[] args)
             dcad_gui_set_next_window_pos(vw / 2 - boxW / 2,
                                          vh / 2 - boxH / 2, condAlways);
             dcad_gui_set_next_window_size(boxW, boxH, condAlways);
+            // The loading panel is a plain panel on the backdrop: no title
+            // bar and no window border.
+            dcad_gui_push_borderless_window();
             if (dcad_gui_begin("Loading project", loadingFlags))
             {
                 auto label = "Loading " ~ baseName(project.entry) ~ "...";
@@ -983,6 +986,7 @@ void main(string[] args)
                     "Preparing the script and 3D preview.".toStringz);
             }
             dcad_gui_end();
+            dcad_gui_pop_style_var();
             dcad_gui_render();
             glfwSwapBuffers(window);
             Thread.sleep(dur!"msecs"(8));
@@ -1428,12 +1432,34 @@ void main(string[] args)
                                 break;
                         }
 
+                        immutable isReasoning = msg.reasoning ||
+                            msg.key.indexOf("reasoning:") >= 0;
+
+                        // Reasoning is not part of the compressed transcript.
+                        // While it streams, show one quiet line; Ctrl/Cmd+O
+                        // reveals the full text.
+                        if (isReasoning && !showAgentActivity)
+                        {
+                            if (!(agent.busy &&
+                                  index + 1 == agent.messages.length))
+                                continue;
+                            dcad_gui_text_colored("  Thinking...\n".toStringz,
+                                                  0.56f, 0.56f, 0.56f, 1);
+                            continue;
+                        }
+                        if (isReasoning)
+                        {
+                            r = 0.50f; g = 0.50f; b = 0.50f;
+                        }
+
                         // Tool calls are compressed to one sentence by
                         // default, like Claude Code's collapsed transcript.
                         // Ctrl/Cmd+O (or Details) reveals the exact input and
                         // full output of every call.
                         string line;
-                        if (msg.role == AgentRole.tool && !showAgentActivity)
+                        if (isReasoning)
+                            line = "  Thinking:\n" ~ msg.text ~ "\n\n";
+                        else if (msg.role == AgentRole.tool && !showAgentActivity)
                         {
                             auto sentence = msg.text.length
                                 ? msg.text : "Tool call";

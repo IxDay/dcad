@@ -49,8 +49,8 @@ public import gui.agentcore.patches : AgentFileDiff, AgentPatchSet,
                                 AgentPatchStore, revertEventData;
 public import gui.agentcore.schema : AgentFinishReason, AgentModelRef,
                                 AgentPromptInput, AgentSessionInfo,
-                                AgentToolCall, AgentToolState, agentField,
-                                agentStringField,
+                                AgentToolCall, AgentToolState, agentBoolField,
+                                agentField, agentStringField,
                                 normalizeFinishReason, parseAgentSessionInfo,
                                 parseAgentPromptInput;
 
@@ -79,7 +79,7 @@ import std.random : uniform;
 import std.process : Config, Pid, Redirect, environment, pipeProcess,
                      wait, kill;
 import std.stdio : File;
-import std.string : splitLines, strip;
+import std.string : indexOf, splitLines, strip;
 
 /// Messages sent from the CLI reader thread to the GUI thread.
 private struct AgentPipeLine
@@ -681,6 +681,7 @@ bool decodeAgentLine(string line, ref AgentMessage[] messages, ref string status
                 messages[$ - 1].text ~= delta;
             else
                 appendMessage(messages, AgentMessage(AgentRole.assistant, delta, key));
+            messages[$ - 1].reasoning = kind == "reasoning";
             status = "Agent working...";
             return true;
         }
@@ -1592,6 +1593,7 @@ final class AgentBridge
             if (msg.toolStatus.length) entry["toolStatus"] = JSONValue(msg.toolStatus);
             if (msg.detail.length) entry["detail"] = JSONValue(msg.detail);
             if (msg.output.length) entry["output"] = JSONValue(msg.output);
+            if (msg.reasoning) entry["reasoning"] = JSONValue(true);
             entries.array ~= entry;
         }
         root["messages"] = entries;
@@ -1606,6 +1608,38 @@ final class AgentBridge
         {
             // A history write failure must not lose the app-cache transcript.
         }
+    }
+
+    /// Older history rows stored tool output inline as
+    /// `Tool name (status)\noutput`. Turn that back into the compressed action
+    /// sentence while keeping the exact output for expanded mode.
+    private static void normalizeToolMessage(ref AgentMessage message)
+    {
+        if (message.role != AgentRole.tool || message.tool.length) return;
+        if (!message.text.startsWith("Tool ")) return;
+
+        auto text = message.text;
+        immutable newline = text.indexOf('\n');
+        auto header = newline >= 0 ? text[0 .. newline] : text;
+        auto output = newline >= 0 ? text[newline + 1 .. $] : "";
+        auto name = header[5 .. $].strip;
+        string status;
+        immutable open = name.indexOf(" (");
+        if (open >= 0)
+        {
+            immutable close = name.indexOf(')', open);
+            if (close > open)
+            {
+                status = name[open + 2 .. close].strip;
+                name = name[0 .. open].strip;
+            }
+        }
+        if (!name.length || name == "result") return;
+
+        message.tool = name;
+        message.toolStatus = status;
+        if (output.length) message.output = output;
+        message.text = agentToolSentence(name, "", status);
     }
 
     private void load()
@@ -1638,6 +1672,9 @@ final class AgentBridge
                 restored.toolStatus = agentStringField(entry.data, "toolStatus");
                 restored.detail = agentStringField(entry.data, "detail");
                 restored.output = agentStringField(entry.data, "output");
+                restored.reasoning = agentBoolField(entry.data, "reasoning") ||
+                    restored.key.indexOf("reasoning:") >= 0;
+                normalizeToolMessage(restored);
                 appendMessage(messages, restored);
             }
         }
@@ -1667,6 +1704,10 @@ final class AgentBridge
                             restored.toolStatus = jsonFieldText(entry, "toolStatus");
                             restored.detail = jsonFieldText(entry, "detail");
                             restored.output = jsonFieldText(entry, "output");
+                            restored.reasoning = agentBoolField(entry,
+                                                                "reasoning") ||
+                                restored.key.indexOf("reasoning:") >= 0;
+                            normalizeToolMessage(restored);
                             appendMessage(messages, restored);
                         }
                 }

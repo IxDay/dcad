@@ -564,6 +564,21 @@ int main(string[] args)
         return 1;
     }
 
+    // Reasoning is kept in the transcript but marked so the UI can hide it in
+    // the collapsed view.
+    AgentMessage[] reasoningTranscript;
+    string reasoningStatus = "idle";
+    auto thought = decodeAgentEvent(`{"event":"session.reasoning.delta","data":` ~
+        `{"sessionID":"ses1","assistantMessageID":"a1","delta":"thinking"}}`);
+    if (!projectAgentEvent(thought, reasoningTranscript, reasoningStatus) ||
+        reasoningTranscript.length != 1 ||
+        !reasoningTranscript[0].reasoning ||
+        reasoningTranscript[0].text != "thinking")
+    {
+        stderr.writeln("reasoning event was not marked");
+        return 1;
+    }
+
     // Schema fields and finish reasons keep upstream names.
     auto info = parseAgentSessionInfo(parseJSON(
         `{"id":"ses1","parentID":"ses0","model":{"id":"big-pickle",` ~

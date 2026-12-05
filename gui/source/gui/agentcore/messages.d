@@ -32,6 +32,9 @@ struct AgentMessage
     /// Exact tool result/output. Shown only in expanded transcript mode and
     /// replayed as the tool result when a conversation is reconstructed.
     string output;
+    /// True for model reasoning/thinking. Hidden in the collapsed transcript
+    /// and revealed by Ctrl/Cmd+O.
+    bool reasoning;
 }
 
 /// Stable role name used in project history JSONL.

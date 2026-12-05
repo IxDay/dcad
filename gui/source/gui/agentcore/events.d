@@ -319,7 +319,9 @@ bool projectAgentEvent(AgentEvent event, ref AgentMessage[] messages,
             {
                 auto key = event.assistantMessageID.length
                     ? event.assistantMessageID : "assistant";
-                if (event.type == AgentEventType.reasoningDelta)
+                immutable isReasoning =
+                    event.type == AgentEventType.reasoningDelta;
+                if (isReasoning)
                     key = "reasoning:" ~ key;
                 // Child-session ids can match the parent's, so keep their
                 // streamed text in its own transcript entry.
@@ -330,6 +332,7 @@ bool projectAgentEvent(AgentEvent event, ref AgentMessage[] messages,
                     messages[$ - 1].text ~= event.delta;
                 else
                     appendMessage(messages, AgentRole.assistant, event.delta, key);
+                messages[$ - 1].reasoning = isReasoning;
             }
             status = "Agent working...";
             return true;
