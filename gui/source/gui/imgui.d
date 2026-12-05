@@ -119,6 +119,12 @@ extern(C) nothrow @nogc
     void dcad_gui_text(const(char)* text);
     void dcad_gui_text_wrapped(const(char)* text);
     void dcad_gui_text_colored(const(char)* text, float r, float g, float b, float a);
+    void dcad_gui_text_wrapped_colored(const(char)* text, float r, float g, float b,
+                                       float a);
+    void dcad_gui_text_shimmer(const(char)* text, float r, float g, float b,
+                               float peak, float a, float elapsed);
+    void dcad_gui_thinking_heading(const(char)* text, float r, float g, float b,
+                                   float peak, float a, float elapsed);
     void dcad_gui_text_selectable(const(char)* id, const(char)* text,
                                   float r, float g, float b, float a);
     void dcad_gui_overlay_text(float x, float y, const(char)* text,

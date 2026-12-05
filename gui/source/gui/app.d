@@ -139,6 +139,87 @@ private string oneLine(string text)
     return result;
 }
 
+/// Clean one line of reasoning for the live tail: drop markdown noise and
+/// collapse whitespace so it reads as a plain activity line.
+private string reasoningLine(string line)
+{
+    auto value = line.strip;
+    while (value.length && (value[0] == '#' || value[0] == '*' ||
+                            value[0] == '>' || value[0] == '-' ||
+                            value[0] == '+'))
+        value = value[1 .. $].strip;
+    // Drop a leading ordered-list marker (`1.` / `1)`).
+    size_t digits;
+    while (digits < value.length && value[digits] >= '0' && value[digits] <= '9')
+        ++digits;
+    if (digits && digits + 1 < value.length &&
+        (value[digits] == '.' || value[digits] == ')') &&
+        value[digits + 1] == ' ')
+        value = value[digits + 2 .. $].strip;
+    string result;
+    bool space;
+    foreach (immutable char raw; value)
+    {
+        char ch = raw;
+        if (ch == '`' || ch == '\r' || ch == '\t') ch = ' ';
+        if (ch == ' ')
+        {
+            if (!space) result ~= ch;
+            space = true;
+        }
+        else
+        {
+            result ~= ch;
+            space = false;
+        }
+    }
+    return result.strip;
+}
+
+/// The latest markdown heading in the reasoning, used as opencode's
+/// `Thinking: <title>` label. Returns an empty string when there is none.
+private string reasoningHeading(string text)
+{
+    string heading;
+    foreach (raw; text.splitLines)
+    {
+        auto line = raw.strip;
+        if (!line.length) continue;
+        if (line[0] == '#')
+        {
+            auto title = line;
+            while (title.length && title[0] == '#') title = title[1 .. $];
+            title = title.strip;
+            if (title.length) heading = title;
+        }
+        else if (line.length > 4 && line.startsWith("**") &&
+                 line.endsWith("**"))
+        {
+            auto title = line[2 .. $ - 2].strip;
+            if (title.length) heading = title;
+        }
+    }
+    // Keep the heading on one short line.
+    heading = reasoningLine(heading);
+    if (heading.length > 72) heading = heading[0 .. 72].strip ~ "…";
+    return heading;
+}
+
+/// The last few non-empty reasoning lines, newest last: the small "tail of
+/// what is going on" shown while the model thinks.
+private string[] reasoningTail(string text, size_t maxLines = 3)
+{
+    string[] lines;
+    foreach (raw; text.splitLines)
+    {
+        auto line = reasoningLine(raw);
+        if (!line.length) continue;
+        lines ~= line;
+        if (lines.length > maxLines) lines = lines[$ - maxLines .. $];
+    }
+    return lines;
+}
+
 /// TextEditor markers use one `line<TAB>message` record per line.
 private string lspMarkerText(LspDiagnostic[] diagnostics, string projectRoot,
                              string activeFile)
@@ -1404,6 +1485,15 @@ void main(string[] args)
                                          logRoom > px(80) ? logRoom : px(80),
                                          childFlagsNone))
                 {
+                    // The newest reasoning part is the one that can still be
+                    // streaming. Its full text stays hidden; the live block
+                    // shows opencode's spinner, shimmering heading and a short
+                    // tail of the most recent lines.
+                    size_t liveReasoning = size_t.max;
+                    foreach (index, msg; agent.messages)
+                        if (msg.reasoning || msg.key.indexOf("reasoning:") >= 0)
+                            liveReasoning = index;
+
                     foreach (index, msg; agent.messages)
                     {
                         string prefix;
@@ -1436,15 +1526,38 @@ void main(string[] args)
                             msg.key.indexOf("reasoning:") >= 0;
 
                         // Reasoning is not part of the compressed transcript.
-                        // While it streams, show one quiet line; Ctrl/Cmd+O
-                        // reveals the full text.
+                        // While it streams, show opencode's thinking animation:
+                        // a braille spinner, a shimmering `Thinking` heading
+                        // and only the last few lines of what it is doing.
+                        // Ctrl/Cmd+O reveals the full text.
                         if (isReasoning && !showAgentActivity)
                         {
-                            if (!(agent.busy &&
+                            if (!(agent.busy && index == liveReasoning &&
                                   index + 1 == agent.messages.length))
                                 continue;
-                            dcad_gui_text_colored("  Thinking...\n".toStringz,
-                                                  0.56f, 0.56f, 0.56f, 1);
+
+                            immutable now = cast(float) glfwGetTime();
+                            auto title = reasoningHeading(msg.text);
+                            auto label = title.length
+                                ? "Thinking: " ~ title : "Thinking";
+                            // A spinner with a fading trail plus a gray label
+                            // that a near-black highlight sweeps across, so it
+                            // reads as black text with opencode's motion.
+                            dcad_gui_thinking_heading(label.toStringz,
+                                                      0.46f, 0.46f, 0.46f,
+                                                      0.02f, 1, now);
+
+                            auto tail = reasoningTail(msg.text);
+                            if (tail.length)
+                            {
+                                string tailText;
+                                foreach (line; tail)
+                                    tailText ~= line ~ "\n";
+                                dcad_gui_text_wrapped_colored(
+                                    tailText.toStringz,
+                                    0.22f, 0.22f, 0.22f, 1);
+                            }
+                            dcad_gui_spacing();
                             continue;
                         }
                         if (isReasoning)

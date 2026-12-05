@@ -562,6 +562,141 @@ extern "C" void dcad_gui_text_colored(const char* text, float r, float g, float 
 {
     ImGui::TextColored(ImVec4(r, g, b, a), "%s", text);
 }
+extern "C" void dcad_gui_text_wrapped_colored(const char* text, float r, float g, float b, float a)
+{
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(r, g, b, a));
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(text ? text : "");
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+}
+
+// A soft highlight that sweeps across the text and loops, the same shape as
+// opencode's thinking shimmer: the head runs just ahead of the trailing band.
+// The text itself stays put while a darker band travels over the glyphs. Used
+// for the live "Thinking" heading, so each character is painted with the
+// colour the sweep reaches at its column.
+static float smoothStep01(float value)
+{
+    float v = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+    return v * v * v * (v * (v * 6.0f - 15.0f) + 10.0f);
+}
+static float shimmerCoast(float value)
+{
+    const float ramp = 0.2f;
+    if (value < ramp) return (value * value) / (2.0f * ramp * (1.0f - ramp));
+    if (value > 1.0f - ramp) return 1.0f - ((1.0f - value) * (1.0f - value)) / (2.0f * ramp * (1.0f - ramp));
+    return (value - ramp * 0.5f) / (1.0f - ramp);
+}
+static float shimmerIntensity(float column, float front, float head, float tail)
+{
+    const float distance = front - column;
+    return distance < 0.0f
+        ? smoothStep01(1.0f + distance / head)
+        : smoothStep01(1.0f - distance / tail);
+}
+static void drawShimmerText(ImFont* font, float size, const ImVec2& origin,
+                            const char* text, float width, float r, float g,
+                            float b, float peak, float a, float elapsed)
+{
+    float cell = font->CalcTextSizeA(size, FLT_MAX, 0.0f, "M").x;
+    if (cell <= 0.0f) cell = size * 0.6f;
+    const float columns = width / cell;
+
+    // One loop every 1.2 s, matching opencode's text shimmer.
+    float phase = elapsed / 1.2f;
+    phase -= std::floor(phase);
+    const float front = -4.0f + shimmerCoast(phase) * (columns + 22.0f);
+
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const char* cursor = text;
+    float x = origin.x;
+    while (*cursor)
+    {
+        unsigned int codepoint = 0;
+        const int length = ImTextCharFromUtf8(&codepoint, cursor, NULL);
+        if (length <= 0) break;
+        const char* next = cursor + length;
+        const float advance = font->CalcTextSizeA(size, FLT_MAX, 0.0f, cursor, next).x;
+        const float level = shimmerIntensity((x - origin.x) / cell, front, 4.0f, 18.0f);
+        const ImU32 color = ImGui::GetColorU32(ImVec4(
+            r + (peak - r) * level,
+            g + (peak - g) * level,
+            b + (peak - b) * level,
+            a));
+        draw->AddText(font, size, ImVec2(x, origin.y), color, cursor, next);
+        x += advance;
+        cursor = next;
+    }
+}
+extern "C" void dcad_gui_text_shimmer(const char* text, float r, float g, float b,
+                                      float peak, float a, float elapsed)
+{
+    if (text == NULL) text = "";
+
+    ImFont* font = ImGui::GetFont();
+    const float size = ImGui::GetFontSize();
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+    const ImVec2 extent = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+    const float width = extent.x > 1.0f ? extent.x : 1.0f;
+
+    // Reserve the line so the transcript layout advances exactly as for
+    // ordinary text, then paint the glyphs ourselves.
+    ImGui::Dummy(ImVec2(width, extent.y > 0.0f ? extent.y : size));
+    drawShimmerText(font, size, start, text, width, r, g, b, peak, a, elapsed);
+}
+
+// The compact live-thinking heading: a spinning ring of dots with a fading
+// trail, then the shimmering label. OpenCode's desktop UI uses the same soft
+// radar motion while the model thinks.
+extern "C" void dcad_gui_thinking_heading(const char* text, float r, float g,
+                                          float b, float peak, float a,
+                                          float elapsed)
+{
+    if (text == NULL) text = "";
+
+    ImFont* font = ImGui::GetFont();
+    const float size = ImGui::GetFontSize();
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+    const ImVec2 extent = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+    const float textWidth = extent.x > 0.0f ? extent.x : 0.0f;
+    const float spinner = size;
+    const float gap = size * 0.45f;
+    const float height = extent.y > 0.0f ? extent.y : size;
+
+    // Reserve the spinner and the label as one item so the transcript lays
+    // out exactly like a normal line.
+    ImGui::Dummy(ImVec2(spinner + gap + textWidth, height));
+
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const ImVec2 center(start.x + spinner * 0.5f,
+                        start.y + height * 0.5f);
+    const float radius = size * 0.34f;
+    const float dot = ImMax(1.0f, size * 0.075f);
+    const int dots = 8;
+    float head = elapsed / 0.8f;
+    head -= std::floor(head);
+    head *= dots;
+    for (int index = 0; index < dots; ++index)
+    {
+        // 0 at the head, growing backwards along the trailing dots.
+        float distance = std::fmod(head - index + dots * 2.0f, (float) dots);
+        const float level = 1.0f - distance / dots;
+        const float angle = (float) index / dots * 6.2831853f - 1.5707963f;
+        const ImVec2 pos(center.x + std::cos(angle) * radius,
+                         center.y + std::sin(angle) * radius);
+        const ImU32 color = ImGui::GetColorU32(ImVec4(
+            r + (peak - r) * level,
+            g + (peak - g) * level,
+            b + (peak - b) * level,
+            a * (0.22f + 0.78f * level)));
+        draw->AddCircleFilled(pos, dot, color, 8);
+    }
+
+    drawShimmerText(font, size,
+                    ImVec2(start.x + spinner + gap, start.y),
+                    text, textWidth, r, g, b, peak, a, elapsed);
+}
 
 // Read-only, word-wrapped text that behaves like a real text field: drag to
 // select, Ctrl/Cmd+C to copy, Ctrl/Cmd+A to select all. The height is derived
