@@ -838,6 +838,39 @@ extern "C" void dcad_gui_text_selectable(const char* id, const char* text,
     ImGui::PopStyleVar(4);
     ImGui::PopStyleColor(3);
 }
+// Right-aligned action on a transcript step's line: a clickable label and a
+// small dim hint, drawn at height `y` (the top of the step's text) so they sit
+// on the same line as the step. The layout cursor is left where it was.
+extern "C" int dcad_gui_step_actions(const char* id, float y, const char* label,
+                                     const char* hint)
+{
+    const ImVec2 restore = ImGui::GetCursorScreenPos();
+    const float lineH = ImGui::GetTextLineHeight();
+    const ImVec2 labelSize = ImGui::CalcTextSize(label);
+    const float hintFont = ImGui::GetFontSize() * 0.78f;
+    ImGui::PushFont(nullptr, hintFont);
+    const ImVec2 hintSize = ImGui::CalcTextSize(hint);
+    const float hintH = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    const float gap = 10.0f * g_uiScale;
+    const float right = restore.x + ImGui::GetContentRegionAvail().x;
+    const float x0 = right - (labelSize.x + gap + hintSize.x);
+
+    ImGui::SetCursorScreenPos(ImVec2(x0, y));
+    const bool clicked = ImGui::InvisibleButton(id, ImVec2(labelSize.x, lineH));
+    const bool hovered = ImGui::IsItemHovered();
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    draw->AddText(ImVec2(x0, y),
+                  ImGui::GetColorU32(hovered ? ImVec4(0.18f, 0.18f, 0.18f, 1.0f)
+                                             : ImVec4(0.45f, 0.45f, 0.45f, 1.0f)),
+                  label);
+    ImGui::PushFont(nullptr, hintFont);
+    draw->AddText(ImVec2(x0 + labelSize.x + gap, y + (lineH - hintH) * 0.5f),
+                  ImGui::GetColorU32(ImVec4(0.70f, 0.70f, 0.70f, 1.0f)), hint);
+    ImGui::PopFont();
+    ImGui::SetCursorScreenPos(restore);
+    return clicked ? 1 : 0;
+}
 extern "C" void dcad_gui_overlay_text(float x, float y, const char* text,
                                        float r, float g, float b, float a)
 {
@@ -1098,6 +1131,15 @@ static int dcad_history_trampoline(ImGuiInputTextCallbackData* data)
     if (g_dcad_history_callback == nullptr)
         return 0;
     ImGuiIO& io = ImGui::GetIO();
+    // Ctrl+U (physical Ctrl, or Cmd on macOS) clears the whole prompt, like a
+    // shell's kill-line. DeleteChars edits the live text state directly.
+    if ((io.KeyCtrl || io.KeySuper) && !io.KeyAlt && !io.KeyShift &&
+        ImGui::IsKeyPressed(ImGuiKey_U, false))
+    {
+        if (data->BufTextLen > 0)
+            data->DeleteChars(0, data->BufTextLen);
+        return 0;
+    }
     if (io.KeyCtrl || io.KeyAlt || io.KeySuper || io.KeyShift)
         return 0;
     int key = 0;

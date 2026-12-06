@@ -13,7 +13,7 @@ import std.file : getcwd, mkdirRecurse, exists, readText, write, dirEntries,
                   SpanMode, isDir, tempDir;
 import std.path : absolutePath, buildPath, baseName, dirName, extension;
 import std.string : toStringz, fromStringz, format, splitLines, startsWith,
-                    endsWith, indexOf, strip;
+                    endsWith, indexOf, strip, stripRight;
 import std.algorithm.sorting : sort;
 import std.array : array, join;
 import std.conv : to;
@@ -205,9 +205,62 @@ private string reasoningHeading(string text)
     return heading;
 }
 
+/// One titled part of a reasoning block: a markdown heading (`## x` or
+/// `**x**`) and the lines that follow it.
+private struct ReasoningSection
+{
+    string title;
+    string body;
+}
+
+/// Split reasoning into its headed sections so each becomes a step the user can
+/// open. Text before the first heading is a section without a title.
+private ReasoningSection[] reasoningSections(string text)
+{
+    ReasoningSection[] sections;
+    ReasoningSection current;
+    bool started;
+    void flush()
+    {
+        if (started && (current.title.length || current.body.strip.length))
+            sections ~= current;
+        current = ReasoningSection.init;
+        started = true;
+    }
+    foreach (raw; text.splitLines)
+    {
+        auto line = raw.strip;
+        string title;
+        if (line.length && line[0] == '#')
+        {
+            auto t = line;
+            while (t.length && t[0] == '#') t = t[1 .. $];
+            title = t.strip;
+        }
+        else if (line.length > 4 && line.startsWith("**") &&
+                 line.endsWith("**"))
+            title = line[2 .. $ - 2].strip;
+
+        if (title.length)
+        {
+            flush();
+            title = reasoningLine(title);
+            if (title.length > 72) title = title[0 .. 72].strip ~ "…";
+            current.title = title;
+        }
+        else
+        {
+            started = true;
+            current.body ~= raw ~ "\n";
+        }
+    }
+    flush();
+    return sections;
+}
+
 /// The last few non-empty reasoning lines, newest last: the small "tail of
 /// what is going on" shown while the model thinks.
-private string[] reasoningTail(string text, size_t maxLines = 4)
+private string[] reasoningTail(string text, size_t maxLines = 3)
 {
     string[] lines;
     foreach (raw; text.splitLines)
@@ -550,12 +603,28 @@ void main(string[] args)
     // macOS needs a compatibility profile for GL 2.1 shaders (GLSL 120).
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
-    auto window = glfwCreateWindow(windowW, windowH, "dcad - editor + preview",
-                                   null, null);
+    // The first project compile runs behind a loading modal. Until it is done
+    // the window is only that modal: small, borderless and centred on the
+    // screen, so the application never appears half-built. It is turned into
+    // the full editor window right after the first load.
+    enum int loadWindowW = 480;
+    enum int loadWindowH = 200;
+    glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+    auto window = glfwCreateWindow(loadWindowW, loadWindowH,
+                                   "dcad - editor + preview", null, null);
+    glfwWindowHint(GLFW_DECORATED, GLFW_TRUE);
     if (window is null)
     {
         stderr.writeln("failed to create GLFW window");
         return;
+    }
+    if (primaryMonitor !is null && mode !is null)
+    {
+        int monitorX, monitorY;
+        glfwGetMonitorPos(primaryMonitor, &monitorX, &monitorY);
+        glfwSetWindowPos(window,
+                         monitorX + (mode.width - loadWindowW) / 2,
+                         monitorY + (mode.height - loadWindowH) / 2);
     }
     scope(exit) glfwDestroyWindow(window);
     glfwMakeContextCurrent(window);
@@ -704,6 +773,8 @@ void main(string[] args)
     /// Transcript messages whose long body the user expanded. Keyed by message
     /// index; cleared when a new session starts.
     bool[size_t] agentExpandedMsgs;
+    /// Tool steps the user opened to see their exact input and output.
+    bool[size_t] agentOpenSteps;
 
     int currentTab;
     ulong agentRevision = agent.revision;
@@ -770,8 +841,9 @@ void main(string[] args)
                 else agent.note("Nothing running");
                 break;
             case "new":
+            case "clear":
                 if (agent.busy) agent.note("Stop the current turn first");
-                else { agent.newSession(); agentExpandedMsgs.clear(); }
+                else { agent.newSession(); agentExpandedMsgs.clear(); agentOpenSteps.clear(); }
                 break;
             case "diff":
                 if (!agent.hasPatch) agent.note("No staged change");
@@ -1053,11 +1125,7 @@ void main(string[] args)
             dcad_gui_get_viewport_size(&vw, &vh);
             immutable boxW = px(420);
             immutable boxH = px(150);
-            // Centre on the 3D preview pane (the fixed right-hand share of
-            // the space after the sidebar), not on the whole window.
-            immutable previewW = (vw - sidebarWidth) * (1.0f - editorShare);
-            immutable previewCx = vw - previewW / 2;
-            dcad_gui_set_next_window_pos(previewCx - boxW / 2,
+            dcad_gui_set_next_window_pos(vw / 2 - boxW / 2,
                                          vh / 2 - boxH / 2, condAlways);
             dcad_gui_set_next_window_size(boxW, boxH, condAlways);
             // The loading panel is a plain panel on the backdrop: no title
@@ -1071,7 +1139,7 @@ void main(string[] args)
                 dcad_gui_spacing();
                 immutable elapsed = cast(float)(glfwGetTime() - started);
                 immutable fraction = 0.5f - 0.45f * cos(elapsed * 3.0f);
-                dcad_gui_progress_bar(fraction, 0f, px(22),
+                dcad_gui_progress_bar(fraction, -1f, px(22),
                                       "Compiling sources".toStringz);
                 dcad_gui_spacing();
                 dcad_gui_text_wrapped(
@@ -1101,6 +1169,11 @@ void main(string[] args)
     // covers the compile; the native menu is installed afterwards so no menu
     // callback can mutate ScriptHost while the worker owns it.
     runWithLoading();
+
+    // The modal window becomes the application window.
+    glfwSetWindowAttrib(window, GLFW_DECORATED, GLFW_TRUE);
+    glfwSetWindowSize(window, windowW, windowH);
+    glfwSetWindowPos(window, 0, 40);
 
     g_menuViewport = viewport;
     scope(exit) g_menuViewport = null;
@@ -1505,6 +1578,64 @@ void main(string[] args)
                         if (msg.reasoning || msg.key.indexOf("reasoning:") >= 0)
                             liveReasoning = index;
 
+                    // One transcript step: a light-grey sentence with its
+                    // `details` toggle and a small Ctrl+O hint right-aligned on
+                    // the same line. Opening the step shows exactly what it did
+                    // (tool input/output, or the full thought), folded when long.
+                    void drawStep(size_t key, string sentence, string details,
+                                  float r, float g, float b)
+                    {
+                        immutable hasDetails = details.strip.length > 0;
+                        immutable open = hasDetails &&
+                            (key in agentOpenSteps) !is null;
+                        string text = "  " ~ sentence ~ "\n";
+                        size_t hidden = 0;
+                        bool fold = false;
+                        if (open)
+                        {
+                            auto lines = details.stripRight.splitLines;
+                            if (lines.length > agentFoldLines + 2)
+                            {
+                                fold = true;
+                                if (key !in agentExpandedMsgs)
+                                {
+                                    hidden = lines.length - agentFoldLines;
+                                    lines = lines[0 .. agentFoldLines];
+                                }
+                            }
+                            text ~= lines.join("\n") ~ "\n";
+                        }
+
+                        float stepX, stepY;
+                        dcad_gui_get_cursor_screen_pos(&stepX, &stepY);
+                        dcad_gui_text_selectable(
+                            format("##agent-step-%d", key).toStringz,
+                            text.toStringz, r, g, b, 1);
+                        if (hasDetails &&
+                            dcad_gui_step_actions(
+                                format("##agent-step-act-%d", key).toStringz,
+                                stepY, open ? "- hide details" : "+ details",
+                                "(ctrl+o to expand)") != 0)
+                        {
+                            if (open) agentOpenSteps.remove(key);
+                            else agentOpenSteps[key] = true;
+                        }
+                        if (fold)
+                        {
+                            auto toggle = hidden > 0
+                                ? format("  + %d more lines (click to expand)##agent-step-fold-%d",
+                                         hidden, key)
+                                : format("  - collapse##agent-step-fold-%d", key);
+                            if (dcad_gui_selectable(toggle.toStringz, 0) != 0 &&
+                                dcad_gui_mouse_clicked(mouseLeft) != 0)
+                            {
+                                if (hidden > 0) agentExpandedMsgs[key] = true;
+                                else agentExpandedMsgs.remove(key);
+                            }
+                            dcad_gui_spacing();
+                        }
+                    }
+
                     foreach (index, msg; agent.messages)
                     {
                         string prefix;
@@ -1535,17 +1666,27 @@ void main(string[] args)
 
                         immutable isReasoning = msg.reasoning ||
                             msg.key.indexOf("reasoning:") >= 0;
+                        immutable liveNow = isReasoning && agent.busy &&
+                            index == liveReasoning &&
+                            index + 1 == agent.messages.length;
 
-                        // Reasoning is not part of the compressed transcript.
-                        // While it streams, show opencode's thinking animation:
-                        // a braille spinner, a shimmering `Thinking` heading
-                        // and only the last few lines of what it is doing.
-                        // Ctrl/Cmd+O reveals the full text.
+                        // Reasoning is a series of steps, one per heading
+                        // (`Thought: FRONT VIEW`, `Thought: PLAN VIEW`, ...).
+                        // Finished sections stay in the transcript and open in
+                        // place; only the newest section of a streaming thought
+                        // is the animated `Thinking` block with its short tail.
                         if (isReasoning && !showAgentActivity)
                         {
-                            if (!(agent.busy && index == liveReasoning &&
-                                  index + 1 == agent.messages.length))
-                                continue;
+                            auto sections = reasoningSections(msg.text);
+                            immutable steps = liveNow && sections.length
+                                ? sections.length - 1 : sections.length;
+                            foreach (k; 0 .. steps)
+                                drawStep(index * 1024 + (k < 1023 ? k : 1023),
+                                    sections[k].title.length
+                                        ? "Thought: " ~ sections[k].title
+                                        : "Thought",
+                                    sections[k].body, 0.50f, 0.50f, 0.50f);
+                            if (!liveNow) continue;
 
                             immutable now = cast(float) glfwGetTime();
                             auto title = reasoningHeading(msg.text);
@@ -1559,14 +1700,15 @@ void main(string[] args)
                                                       0.02f, 1, now);
 
                             auto tail = reasoningTail(msg.text);
-                            // A fixed four-line slot: the transcript does not
-                            // move while the newest lines stream in, and each
-                            // line is trimmed to one visual row.
-                            string tailText;
-                            foreach (line; tail)
-                                tailText ~= line ~ "\n";
-                            dcad_gui_text_tail(tailText.toStringz, 4,
-                                               0.62f, 0.62f, 0.62f, 1);
+                            if (tail.length)
+                            {
+                                string tailText;
+                                foreach (line; tail)
+                                    tailText ~= line ~ "\n";
+                                dcad_gui_text_wrapped_colored(
+                                    tailText.toStringz,
+                                    0.62f, 0.62f, 0.62f, 1);
+                            }
                             dcad_gui_spacing();
                             continue;
                         }
@@ -1576,20 +1718,26 @@ void main(string[] args)
                         }
 
                         // Tool calls are compressed to one sentence by
-                        // default, like Claude Code's collapsed transcript.
-                        // Ctrl/Cmd+O (or Details) reveals the exact input and
-                        // full output of every call.
-                        string line;
-                        if (isReasoning)
-                            line = "  Thinking:\n" ~ msg.text ~ "\n\n";
-                        else if (msg.role == AgentRole.tool && !showAgentActivity)
+                        // default, like Claude Code's collapsed transcript. Each
+                        // opens in place; Ctrl/Cmd+O (or Details) opens them all.
+                        if (msg.role == AgentRole.tool && !showAgentActivity)
                         {
                             auto sentence = msg.text.length
                                 ? msg.text : "Tool call";
                             immutable newline = sentence.indexOf('\n');
                             if (newline >= 0) sentence = sentence[0 .. newline];
-                            line = "  " ~ sentence ~ "\n";
+                            string details;
+                            if (msg.detail.length)
+                                details ~= "  input: " ~ msg.detail ~ "\n";
+                            if (msg.output.length)
+                                details ~= "  output:\n" ~ msg.output ~ "\n";
+                            drawStep(index * 1024, sentence, details, r, g, b);
+                            continue;
                         }
+
+                        string line;
+                        if (isReasoning)
+                            line = "  Thinking:\n" ~ msg.text ~ "\n\n";
                         else if (msg.role == AgentRole.tool)
                         {
                             auto sentence = msg.text.length
@@ -1607,9 +1755,7 @@ void main(string[] args)
 
                         // Long bodies are one step among many: keep the first
                         // lines visible and fold the rest behind a clickable
-                        // row so important steps stay findable. Messages the
-                        // user is still typing to or that are short are shown
-                        // in full.
+                        // row so important steps stay findable.
                         size_t hiddenLines = 0;
                         bool canFold = false;
                         if (msg.role != AgentRole.user && !isReasoning)

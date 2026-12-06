@@ -124,7 +124,7 @@ calls and results), and `patches/` for reversible model edits. The structured
 conversation is checkpointed during the turn and replayed on the next prompt,
 so the agent keeps context across turns and a stopped or interrupted turn is
 still recoverable. Each session's `history.jsonl` rows are preserved when
-another session is written. `/new` starts a fresh conversation while keeping
+another session is written. `/new` (or `/clear`) starts a fresh conversation while keeping
 the recorded ones. `max_steps` in `config.toml` or `DCAD_AGENT_MAX_STEPS` raises
 the per-prompt model/tool round budget (default 64; subagents use at most 16).
 The config's `name` is optional and defaults to the directory name. API
@@ -160,6 +160,7 @@ working with compiler diagnostics and reports that state in the status line.
 | Code / Agent tabs | Click the fixed tabs at the top of the editor pane |
 | Run script | Cmd/Ctrl+Enter, or the Run icon (Code tab) |
 | Send agent prompt | Enter in the Agent prompt; Cmd/Ctrl+Enter adds a newline |
+| Clear agent prompt | Ctrl+U in the Agent prompt (Cmd+U also works on macOS) |
 | Cycle agent prompt history | Up/Down in the Agent prompt |
 | Select or copy agent text | Drag across a message; Ctrl/Cmd+C copies |
 | List or switch free models | `/models` opens the picker; Up/Down, Enter, Esc |

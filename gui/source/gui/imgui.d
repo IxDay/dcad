@@ -113,6 +113,8 @@ extern(C) nothrow @nogc
     void dcad_gui_get_window_size(float* w, float* h);
     void dcad_gui_get_cursor_screen_pos(float* x, float* y);
     void dcad_gui_set_cursor_screen_pos(float x, float y);
+    int  dcad_gui_step_actions(const(char)* id, float y, const(char)* label,
+                               const(char)* hint);
     void dcad_gui_get_viewport_size(float* w, float* h);
     int  dcad_gui_is_window_hovered();
     int  dcad_gui_is_window_focused();
