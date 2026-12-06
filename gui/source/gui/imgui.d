@@ -125,6 +125,8 @@ extern(C) nothrow @nogc
                                float peak, float a, float elapsed);
     void dcad_gui_thinking_heading(const(char)* text, float r, float g, float b,
                                    float peak, float a, float elapsed);
+    void dcad_gui_text_tail(const(char)* text, int lineCount, float r, float g,
+                            float b, float a);
     void dcad_gui_text_selectable(const(char)* id, const(char)* text,
                                   float r, float g, float b, float a);
     void dcad_gui_overlay_text(float x, float y, const(char)* text,

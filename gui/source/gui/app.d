@@ -15,7 +15,7 @@ import std.path : absolutePath, buildPath, baseName, dirName, extension;
 import std.string : toStringz, fromStringz, format, splitLines, startsWith,
                     endsWith, indexOf, strip;
 import std.algorithm.sorting : sort;
-import std.array : array;
+import std.array : array, join;
 import std.conv : to;
 import std.math : cos;
 import std.process : environment;
@@ -207,7 +207,7 @@ private string reasoningHeading(string text)
 
 /// The last few non-empty reasoning lines, newest last: the small "tail of
 /// what is going on" shown while the model thinks.
-private string[] reasoningTail(string text, size_t maxLines = 3)
+private string[] reasoningTail(string text, size_t maxLines = 4)
 {
     string[] lines;
     foreach (raw; text.splitLines)
@@ -241,6 +241,10 @@ private string lspMarkerText(LspDiagnostic[] diagnostics, string projectRoot,
 
 // Split the space left after the sidebar: 3/5 code editor, 2/5 preview.
 private enum float editorShare = 3.0f / 5.0f;
+
+/// Lines of a long transcript message shown before it folds into a
+/// click-to-expand row.
+private enum size_t agentFoldLines = 10;
 
 // Icon textures rasterised from VS Code's own assets: the `theme-seti`
 // extension's light file icons and codicons for folders/toolbar. See
@@ -697,6 +701,9 @@ void main(string[] args)
     /// Force one scroll-to-bottom after switching to the Agent tab, even when
     /// the transcript has not changed since the last visit.
     bool agentScrollPending;
+    /// Transcript messages whose long body the user expanded. Keyed by message
+    /// index; cleared when a new session starts.
+    bool[size_t] agentExpandedMsgs;
 
     int currentTab;
     ulong agentRevision = agent.revision;
@@ -764,7 +771,7 @@ void main(string[] args)
                 break;
             case "new":
                 if (agent.busy) agent.note("Stop the current turn first");
-                else agent.newSession();
+                else { agent.newSession(); agentExpandedMsgs.clear(); }
                 break;
             case "diff":
                 if (!agent.hasPatch) agent.note("No staged change");
@@ -1046,7 +1053,11 @@ void main(string[] args)
             dcad_gui_get_viewport_size(&vw, &vh);
             immutable boxW = px(420);
             immutable boxH = px(150);
-            dcad_gui_set_next_window_pos(vw / 2 - boxW / 2,
+            // Centre on the 3D preview pane (the fixed right-hand share of
+            // the space after the sidebar), not on the whole window.
+            immutable previewW = (vw - sidebarWidth) * (1.0f - editorShare);
+            immutable previewCx = vw - previewW / 2;
+            dcad_gui_set_next_window_pos(previewCx - boxW / 2,
                                          vh / 2 - boxH / 2, condAlways);
             dcad_gui_set_next_window_size(boxW, boxH, condAlways);
             // The loading panel is a plain panel on the backdrop: no title
@@ -1548,15 +1559,14 @@ void main(string[] args)
                                                       0.02f, 1, now);
 
                             auto tail = reasoningTail(msg.text);
-                            if (tail.length)
-                            {
-                                string tailText;
-                                foreach (line; tail)
-                                    tailText ~= line ~ "\n";
-                                dcad_gui_text_wrapped_colored(
-                                    tailText.toStringz,
-                                    0.22f, 0.22f, 0.22f, 1);
-                            }
+                            // A fixed four-line slot: the transcript does not
+                            // move while the newest lines stream in, and each
+                            // line is trimmed to one visual row.
+                            string tailText;
+                            foreach (line; tail)
+                                tailText ~= line ~ "\n";
+                            dcad_gui_text_tail(tailText.toStringz, 4,
+                                               0.62f, 0.62f, 0.62f, 1);
                             dcad_gui_spacing();
                             continue;
                         }
@@ -1595,11 +1605,49 @@ void main(string[] args)
                         else
                             line = prefix ~ msg.text ~ "\n\n";
 
+                        // Long bodies are one step among many: keep the first
+                        // lines visible and fold the rest behind a clickable
+                        // row so important steps stay findable. Messages the
+                        // user is still typing to or that are short are shown
+                        // in full.
+                        size_t hiddenLines = 0;
+                        bool canFold = false;
+                        if (msg.role != AgentRole.user && !isReasoning)
+                        {
+                            auto allLines = line.splitLines;
+                            if (allLines.length > agentFoldLines + 2)
+                            {
+                                canFold = true;
+                                if (index !in agentExpandedMsgs)
+                                {
+                                    hiddenLines = allLines.length - agentFoldLines;
+                                    line = allLines[0 .. agentFoldLines].join("\n")
+                                         ~ "\n";
+                                }
+                            }
+                        }
+
                         // Read-only inputs give each message drag-selection,
                         // Ctrl/Cmd+C and word wrap while keeping its role colour.
                         dcad_gui_text_selectable(
                             format("##agent-msg-%d", cast(int) index).toStringz,
                             line.toStringz, r, g, b, 1);
+
+                        if (canFold)
+                        {
+                            immutable folded = hiddenLines > 0;
+                            auto toggle = folded
+                                ? format("  + %d more lines (click to expand)##fold-%d",
+                                         hiddenLines, cast(int) index)
+                                : format("  - collapse##fold-%d", cast(int) index);
+                            if (dcad_gui_selectable(toggle.toStringz, 0) != 0 &&
+                                dcad_gui_mouse_clicked(mouseLeft) != 0)
+                            {
+                                if (folded) agentExpandedMsgs[index] = true;
+                                else agentExpandedMsgs.remove(index);
+                            }
+                            dcad_gui_spacing();
+                        }
                     }
                     if (agent.revision != agentRevision || agentScrollPending)
                     {

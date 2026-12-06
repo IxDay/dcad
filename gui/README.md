@@ -101,9 +101,14 @@ then Ctrl/Cmd+C copies it; Ctrl/Cmd+A selects the whole message. The transcript
 follows new output and jumps to the bottom when the Agent tab opens. Tool calls
 are compressed to one sentence describing the action (`Reading main.d`,
 `Ran \`mise check\``), like Claude Code's collapsed transcript. While the model
-thinks, a spinner with a fading trail sits beside a black `Thinking` heading
-whose shimmer sweeps like OpenCode's, followed by only the last three non-empty
-lines of the current thought. The full reasoning appears only when expanded.
+thinks, OpenCode's amber Soft Radar spinner sits beside a black `Thinking`
+heading whose shimmer sweeps, followed by a fixed four-line slot showing only
+the newest lines of the current thought in light grey. The reserved height never changes, so
+the transcript does not jump while text streams; the full reasoning appears
+only when expanded.
+Long messages (assistant text, errors, expanded tool output) show their first
+ten lines and fold the rest behind a `+ N more lines` row; click it to expand
+and `- collapse` to fold again, so each step stays easy to find.
 A compact activity strip above the transcript counts the current
 turn's commands, subagents, edits and tool calls and shows the newest action.
 Ctrl/Cmd+O, or the **Details** button, expands every call with its exact input
