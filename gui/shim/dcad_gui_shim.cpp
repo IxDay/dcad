@@ -856,9 +856,15 @@ extern "C" int dcad_gui_step_actions(const char* id, float y, const char* label,
     const float right = restore.x + ImGui::GetContentRegionAvail().x;
     const float x0 = right - (labelSize.x + gap + hintSize.x);
 
-    ImGui::SetCursorScreenPos(ImVec2(x0, y));
-    const bool clicked = ImGui::InvisibleButton(id, ImVec2(labelSize.x, lineH));
-    const bool hovered = ImGui::IsItemHovered();
+    // Hit-test a rectangle without moving the layout cursor: moving it with
+    // SetCursorScreenPos trips ImGui's "cursor used to extend boundaries"
+    // assertion when the window ends right after a step.
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    const ImGuiID buttonId = window->GetID(id);
+    const ImRect bb(ImVec2(x0, y), ImVec2(x0 + labelSize.x, y + lineH));
+    bool hovered = false, held = false, clicked = false;
+    if (ImGui::ItemAdd(bb, buttonId))
+        clicked = ImGui::ButtonBehavior(bb, buttonId, &hovered, &held);
     ImDrawList* draw = ImGui::GetWindowDrawList();
     draw->AddText(ImVec2(x0, y),
                   ImGui::GetColorU32(hovered ? ImVec4(0.18f, 0.18f, 0.18f, 1.0f)
@@ -868,7 +874,6 @@ extern "C" int dcad_gui_step_actions(const char* id, float y, const char* label,
     draw->AddText(ImVec2(x0 + labelSize.x + gap, y + (lineH - hintH) * 0.5f),
                   ImGui::GetColorU32(ImVec4(0.70f, 0.70f, 0.70f, 1.0f)), hint);
     ImGui::PopFont();
-    ImGui::SetCursorScreenPos(restore);
     return clicked ? 1 : 0;
 }
 extern "C" void dcad_gui_overlay_text(float x, float y, const char* text,
