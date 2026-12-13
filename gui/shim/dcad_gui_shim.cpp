@@ -888,6 +888,14 @@ extern "C" void dcad_gui_overlay_text(float x, float y, const char* text,
                         2.0f);
     draw->AddText(pos, ImGui::GetColorU32(ImVec4(r, g, b, a)), text);
 }
+extern "C" void dcad_gui_overlay_line(float x0, float y0, float x1, float y1,
+                                      float r, float g, float b, float a,
+                                      float thickness)
+{
+    ImGui::GetWindowDrawList()->AddLine(
+        ImVec2(x0, y0), ImVec2(x1, y1),
+        ImGui::GetColorU32(ImVec4(r, g, b, a)), thickness);
+}
 extern "C" int dcad_gui_button(const char* label)
 {
     // Base16 Light button.foreground is #181818 on the blue button background.
@@ -919,6 +927,21 @@ extern "C" void dcad_gui_progress_bar(float fraction, float w, float h,
 {
     ImGui::ProgressBar(fraction < 0.0f ? 0.0f : fraction > 1.0f ? 1.0f : fraction,
                        ImVec2(w, h), overlay);
+}
+// Progress bar with its label centred on the whole bar (not on the fill).
+extern "C" void dcad_gui_progress_bar_follow(float fraction, float w, float h,
+                                             const char* label)
+{
+    fraction = fraction < 0.0f ? 0.0f : fraction > 1.0f ? 1.0f : fraction;
+    ImGui::ProgressBar(fraction, ImVec2(w, h), "");
+    if (!label || !*label) return;
+    const ImVec2 mn = ImGui::GetItemRectMin();
+    const ImVec2 mx = ImGui::GetItemRectMax();
+    const ImVec2 ts = ImGui::CalcTextSize(label);
+    const float x = mn.x + ((mx.x - mn.x) - ts.x) * 0.5f;
+    const float y = mn.y + ((mx.y - mn.y) - ts.y) * 0.5f;
+    ImGui::GetWindowDrawList()->AddText(ImVec2(x, y),
+        ImGui::GetColorU32(ImGuiCol_Text), label);
 }
 extern "C" void dcad_gui_separator(void) { ImGui::Separator(); }
 extern "C" void dcad_gui_vertical_separator(void)
@@ -1066,6 +1089,17 @@ extern "C" int dcad_gui_selectable_icon(const char* id, const char* label,
 extern "C" void dcad_gui_tree_gap(void)
 {
     ImGui::Dummy(ImVec2(0.0f, 2.0f * g_uiScale));
+}
+
+// Right-click menu on the item just submitted: begin/end bracket the entries.
+extern "C" int dcad_gui_begin_item_context(const char* id)
+{
+    return ImGui::BeginPopupContextItem(id) ? 1 : 0;
+}
+extern "C" void dcad_gui_end_popup(void) { ImGui::EndPopup(); }
+extern "C" void dcad_gui_set_clipboard(const char* text)
+{
+    ImGui::SetClipboardText(text);
 }
 
 extern "C" int dcad_gui_selectable(const char* label, int selected)

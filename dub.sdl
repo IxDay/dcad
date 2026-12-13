@@ -16,10 +16,13 @@ libs "TKernel" "TKMath" "TKG2d" "TKG3d" "TKGeomBase" "TKGeomAlgo" \
      "TKXSBase" "TKMesh"
 # OCCT 7.7 in Debian/Ubuntu splits Data Exchange differently from Homebrew
 # and the official 7.9 MSVC packages, which ship aggregate TKDE/TKDESTEP.
-libs "TKDE" "TKDESTEP" platform="osx"
-libs "TKDE" "TKDESTEP" platform="windows"
+libs "TKDE" "TKDESTEP" "TKDEGLTF" "TKRWMesh" "TKXCAF" "TKLCAF" "TKCDF" \
+     "TKService" "TKCAF" platform="osx"
+libs "TKDE" "TKDESTEP" "TKDEGLTF" "TKRWMesh" "TKXCAF" "TKLCAF" "TKCDF" \
+     "TKService" "TKCAF" platform="windows"
 libs "TKSTEP" "TKSTEPBase" "TKSTEPAttr" "TKSTEP209" \
-     "TKXDESTEP" "TKXDEIGES" platform="linux"
+     "TKXDESTEP" "TKXDEIGES" "TKRWMesh" "TKXCAF" "TKLCAF" "TKCDF" \
+     "TKService" "TKCAF" platform="linux"
 libs "stdc++" platform="linux"
 libs "c++" platform="osx"
 lflags "-L/opt/homebrew/lib" "-rpath" "/opt/homebrew/lib" platform="osx"

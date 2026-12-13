@@ -17,12 +17,15 @@ namespace
 {
 void (*g_onSelect)(int) = nullptr;
 void (*g_onNewProject)() = nullptr;
+void (*g_onExport)(int) = nullptr;
 HWND g_hwnd = nullptr;
 HMENU g_menu = nullptr;
 HMENU g_view = nullptr;
 WNDPROC g_original = nullptr;
 
 const UINT NEW_PROJECT = 1101;
+const UINT EXPORT_GLB = 1102;
+const UINT EXPORT_SVG = 1103;
 const UINT SHADER_DEFAULT = 1001;
 const UINT SHADER_WOOD = 1002;
 
@@ -39,6 +42,8 @@ LRESULT CALLBACK menuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         switch (LOWORD(wParam))
         {
         case NEW_PROJECT:  if (g_onNewProject) g_onNewProject(); return 0;
+        case EXPORT_GLB:   if (g_onExport) g_onExport(0); return 0;
+        case EXPORT_SVG:   if (g_onExport) g_onExport(1); return 0;
         case SHADER_DEFAULT: selectMode(SHADER_DEFAULT, 0); return 0;
         case SHADER_WOOD:    selectMode(SHADER_WOOD, 1);    return 0;
         default: break;
@@ -46,6 +51,11 @@ LRESULT CALLBACK menuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
     return CallWindowProc(g_original, hwnd, msg, wParam, lParam);
 }
+}
+
+extern "C" void dcad_set_export_callback(void (*onExport)(int))
+{
+    g_onExport = onExport;
 }
 
 extern "C" void dcad_install_native_menu(void* window, void* display,
@@ -60,6 +70,11 @@ extern "C" void dcad_install_native_menu(void* window, void* display,
 
     HMENU file = CreateMenu();
     AppendMenuA(file, MF_STRING, NEW_PROJECT, "New Project...\tCtrl+N");
+    AppendMenuA(file, MF_SEPARATOR, 0, nullptr);
+    HMENU exportMenu = CreateMenu();
+    AppendMenuA(exportMenu, MF_STRING, EXPORT_GLB, "GLB (.glb)...");
+    AppendMenuA(exportMenu, MF_STRING, EXPORT_SVG, "SVG report (.svg)...");
+    AppendMenuA(file, MF_POPUP, reinterpret_cast<UINT_PTR>(exportMenu), "Export");
 
     g_view = CreateMenu();
     AppendMenuA(g_view, MF_STRING, SHADER_DEFAULT, "Default (VS Code yellow)");

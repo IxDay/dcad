@@ -2,10 +2,10 @@
 # let you iterate on the GUI (and the packaged macOS app) without pushing.
 #
 #   mise run build     incremental debug GUI build
-#   mise run run       launch the GUI from the checkout
+#   mise run app       dev mode: incremental debug build + launch from the checkout
 #   mise run test      headless agent/script smoke test
 #   mise run check     full acceptance suite used by CI
-#   mise run app       build (when needed), install + launch ~/Downloads/dcad.app
+#   mise run dist      build (when needed), install + launch ~/Downloads/dcad.app
 #   mise run open      launch the installed app
 #   mise run package   build the .app.zip without installing it
 #   mise run release   CI-equivalent release build (slow) + package
@@ -38,9 +38,9 @@ exit "$missing"
 description = "Build the GUI incrementally (debug)"
 run = "dub build :gui"
 
-[tasks.run]
-alias = "gui"
-description = "Run the GUI from the checkout"
+[tasks.app]
+alias = ["run", "gui"]
+description = "Dev mode: incremental debug build, launch the GUI from the checkout"
 run = "dub run :gui"
 
 [tasks.test]
@@ -68,9 +68,9 @@ outputs = ["dist/*.app.zip"]
 run = "bash tools/build_local_app.sh --no-install"
 
 # The cheap half: always install the current zip and launch the app, even when
-# `package` was skipped. No sources/outputs here on purpose, so `mise run app`
+# `package` was skipped. No sources/outputs here on purpose, so `mise run dist`
 # relaunches the installed bundle every time.
-[tasks.app]
+[tasks.dist]
 description = "Build (when needed), install and launch ~/Downloads/dcad.app"
 depends = ["package"]
 run = "bash tools/install_local_app.sh"

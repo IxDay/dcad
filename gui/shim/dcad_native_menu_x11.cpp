@@ -31,6 +31,7 @@ enum MenuKind { MENU_NONE, MENU_FILE, MENU_VIEW };
 
 void (*g_onSelect)(int) = nullptr;
 void (*g_onNewProject)() = nullptr;
+void (*g_onExport)(int) = nullptr;
 Display* g_display = nullptr;
 Window g_parent = None;
 Window g_bar = None;
@@ -54,7 +55,7 @@ void drawBar()
 
 int popupHeight()
 {
-    return g_popupKind == MENU_FILE ? BAR_HEIGHT * 2 : POPUP_HEIGHT;
+    return g_popupKind == MENU_FILE ? BAR_HEIGHT * 4 : POPUP_HEIGHT;
 }
 
 void drawPopup()
@@ -66,6 +67,13 @@ void drawPopup()
     if (g_popupKind == MENU_FILE)
     {
         XDrawString(g_display, g_popup, g_gc, 10, 16, "New Project...", 14);
+        XDrawLine(g_display, g_popup, g_gc, 2, BAR_HEIGHT, POPUP_WIDTH - 3,
+                  BAR_HEIGHT);
+        // This bar has no nested menus: File > Export is one flat row.
+        XDrawString(g_display, g_popup, g_gc, 10, 16 + BAR_HEIGHT,
+                    "Export > GLB...", 15);
+        XDrawString(g_display, g_popup, g_gc, 10, 16 + 2 * BAR_HEIGHT,
+                    "Export > SVG report...", 22);
         return;
     }
 
@@ -111,6 +119,11 @@ void openPopup(MenuKind kind)
     g_popupKind = kind;
     g_popupOpen = true;
 }
+}
+
+extern "C" void dcad_set_export_callback(void (*onExport)(int))
+{
+    g_onExport = onExport;
 }
 
 extern "C" void dcad_install_native_menu(void* window, void* display,
@@ -201,8 +214,11 @@ extern "C" void dcad_native_menu_poll()
             }
             else if (g_popupKind == MENU_FILE)
             {
+                const bool exporting = py >= BAR_HEIGHT;
                 closePopup();
-                if (g_onNewProject) g_onNewProject();
+                const int format = py >= 2 * BAR_HEIGHT ? 1 : 0;
+                if (exporting) { if (g_onExport) g_onExport(format); }
+                else if (g_onNewProject) g_onNewProject();
             }
             else
             {

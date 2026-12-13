@@ -361,8 +361,21 @@ private string recentLines(string text, size_t limit = 12)
 private AgentShellResult runShell(string command, string projectRoot,
                                   scope void delegate(string) progress)
 {
+    // Scratch output (temporary files, Python bytecode, intermediate data)
+    // goes to `.dcad/work` so the project root only holds real sources.
+    string[string] env;
+    try
+    {
+        immutable work = buildPath(projectRoot, ".dcad", "work");
+        mkdirRecurse(work);
+        env["DCAD_WORK"] = work;
+        env["TMPDIR"] = work;
+        env["PYTHONPYCACHEPREFIX"] = buildPath(work, "pycache");
+        env["PYTHONDONTWRITEBYTECODE"] = "1";
+    }
+    catch (Exception) {}
     auto pipes = pipeShell(command, Redirect.stdout | Redirect.stderrToStdout,
-                           null, Config.none, projectRoot);
+                           env, Config.none, projectRoot);
     ubyte[] stored;
     string tail;
     foreach (ubyte[] chunk; pipes.stdout.byChunk(4096))

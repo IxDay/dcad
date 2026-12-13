@@ -567,11 +567,37 @@ public:
         return result;
     }
 
+    /// Project a world-space point into the current view, as fractions of the
+    /// canvas (0..1, y down). False when it is behind the camera or far off.
+    bool projectWorld(float[3] p, ref float nx, ref float ny)
+    {
+        if (width <= 0 || height <= 0) return false;
+        immutable aspect = cast(float) width / height;
+        immutable far_ = max(distance * 10, 1000f);
+        Mat4 proj;
+        if (orthographic)
+        {
+            immutable halfH = distance * tan(0.8f / 2);
+            proj = ortho(halfH * aspect, halfH, 0.1f, far_);
+        }
+        else
+            proj = perspective(0.8f, aspect, 0.1f, far_);
+        const cp = cos(pitch);
+        float[3] eye = [
+            target[0] + distance * cp * cos(yaw),
+            target[1] + distance * cp * sin(yaw),
+            target[2] + distance * sin(pitch)
+        ];
+        auto view = lookAt(eye, target, [0f, 0f, 1f]);
+        return projectAxis(p, proj, view, nx, ny);
+    }
+
     /// Index of the assembly part highlighted from the parts list (-1 = none).
     void setHighlightPart(int i) { highlightPart = i; }
 
     /// Surface shading selected from the View > Shader menu.
     void setShaderMode(ShaderMode mode) nothrow { shaderMode = mode; }
+    ShaderMode currentShaderMode() const nothrow { return shaderMode; }
 
     /// Render into the FBO. `w`/`h` are in framebuffer pixels.
     void render(int w, int h)

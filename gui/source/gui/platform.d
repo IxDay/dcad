@@ -132,10 +132,12 @@ public:
 private enum string[] commonOcctLibraries = [
     "TKernel", "TKMath", "TKG2d", "TKG3d", "TKGeomBase", "TKGeomAlgo",
     "TKBRep", "TKTopAlgo", "TKPrim", "TKBO", "TKBool", "TKFillet",
-    "TKOffset", "TKXSBase", "TKMesh"
+    "TKOffset", "TKXSBase", "TKMesh",
+    // GLB export: XCAF document model and the glTF writer's mesh layer.
+    "TKXCAF", "TKLCAF", "TKCDF", "TKCAF", "TKService", "TKRWMesh"
 ];
 /// Homebrew and the official MSVC package ship aggregate Data Exchange libs.
-private enum string[] bundledOcctExtras = ["TKDE", "TKDESTEP"];
+private enum string[] bundledOcctExtras = ["TKDE", "TKDESTEP", "TKDEGLTF"];
 /// Debian/Ubuntu OCCT 7.7 splits the same functionality into step libraries.
 private enum string[] distroOcctExtras = [
     "TKSTEP", "TKSTEPBase", "TKSTEPAttr", "TKSTEP209", "TKXDESTEP",

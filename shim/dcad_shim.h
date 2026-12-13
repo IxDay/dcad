@@ -41,6 +41,9 @@ int dcad_guarded_fillet(const void *shape, const int *edges, int n,
                         double radius, void **out);
 int dcad_guarded_extrude(const void *profile, double height, void **out);
 int dcad_guarded_step_write(const void *shape, const char *path);
+/* rgb: optional sRGB colour (3 doubles, 0..1) per shape; may be NULL. */
+int dcad_guarded_glb_write(const void **shapes, const char **names,
+                           const double *rgb, int n, const char *path);
 
 /* A true circular face (gp_Circ -> edge -> wire -> face). Needed because
  * opencascade::handle<Geom_Curve> cannot be declared in extern(C++). */

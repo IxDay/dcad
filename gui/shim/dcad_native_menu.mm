@@ -13,6 +13,7 @@ extern "C" void dcad_install_native_menu(void* window, void* display,
 extern "C" void dcad_native_menu_poll();
 
 namespace {
+void (*g_onExport)(int) = nullptr;
 void (*g_onSelect)(int) = nullptr;
 void (*g_onNewProject)() = nullptr;
 int g_mode = 0;
@@ -35,6 +36,8 @@ void selectMode(int mode)
 - (void)selectDefault:(id)sender;
 - (void)selectWood:(id)sender;
 - (void)newProject:(id)sender;
+- (void)exportGlb:(id)sender;
+- (void)exportSvg:(id)sender;
 @end
 
 @implementation DcadMenuTarget
@@ -45,7 +48,24 @@ void selectMode(int mode)
     (void)sender;
     if (g_onNewProject) g_onNewProject();
 }
+- (void)exportGlb:(id)sender
+{
+    (void)sender;
+    if (g_onExport) g_onExport(0);
+}
+- (void)exportSvg:(id)sender
+{
+    (void)sender;
+    if (g_onExport) g_onExport(1);
+}
 @end
+
+// Registered separately so the long-standing install signature is stable.
+// The argument is the export format; 0 is GLB.
+extern "C" void dcad_set_export_callback(void (*onExport)(int))
+{
+    g_onExport = onExport;
+}
 
 extern "C" void dcad_install_native_menu(void* window, void* display,
                                          void (*onSelect)(int),
@@ -89,6 +109,21 @@ extern "C" void dcad_install_native_menu(void* window, void* display,
                                       keyEquivalent:@"n"];
     [newItem setTarget:g_target];
     [newItem setKeyEquivalentModifierMask:NSEventModifierFlagCommand];
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem* exportItem = [[NSMenuItem alloc] initWithTitle:@"Export"
+                                                        action:nil
+                                                 keyEquivalent:@""];
+    NSMenu* exportMenu = [[NSMenu alloc] initWithTitle:@"Export"];
+    NSMenuItem* glbItem = [exportMenu addItemWithTitle:@"GLB (.glb)..."
+                                                action:@selector(exportGlb:)
+                                         keyEquivalent:@""];
+    [glbItem setTarget:g_target];
+    NSMenuItem* svgItem = [exportMenu addItemWithTitle:@"SVG report (.svg)..."
+                                                action:@selector(exportSvg:)
+                                         keyEquivalent:@""];
+    [svgItem setTarget:g_target];
+    [exportItem setSubmenu:exportMenu];
+    [fileMenu addItem:exportItem];
     [fileItem setSubmenu:fileMenu];
     [mainMenu addItem:fileItem];
 

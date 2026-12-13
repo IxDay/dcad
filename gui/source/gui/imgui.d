@@ -77,6 +77,8 @@ alias NewProjectCallback = extern(C) void function();
 alias AgentHistoryCallback = extern(C) int function(int key, char* buf,
                                                     int bufSize, void* userData);
 
+extern(C) nothrow @nogc void dcad_set_export_callback(void function(int) onExport);
+
 extern(C) nothrow @nogc void dcad_install_native_menu(
     void* window, void* display, ShaderMenuCallback onShader,
     NewProjectCallback onNewProject);
@@ -133,12 +135,16 @@ extern(C) nothrow @nogc
                                   float r, float g, float b, float a);
     void dcad_gui_overlay_text(float x, float y, const(char)* text,
                                float r, float g, float b, float a);
+    void dcad_gui_overlay_line(float x0, float y0, float x1, float y1,
+                               float r, float g, float b, float a,
+                               float thickness);
     int  dcad_gui_button(const(char)* label);
     void dcad_gui_set_item_tooltip(const(char)* text);
     void dcad_gui_same_line();
     void dcad_gui_align_text_to_frame_padding();
     float dcad_gui_content_region_avail_x();
     void dcad_gui_progress_bar(float fraction, float w, float h, const(char)* overlay);
+    void dcad_gui_progress_bar_follow(float fraction, float w, float h, const(char)* label);
     void dcad_gui_separator();
     void dcad_gui_vertical_separator();
     void dcad_gui_spacing();
@@ -171,6 +177,9 @@ extern(C) nothrow @nogc
     void dcad_gui_tree_gap();
     void dcad_gui_tree_pop();
     int  dcad_gui_selectable(const(char)* label, int selected);
+    int  dcad_gui_begin_item_context(const(char)* id);
+    void dcad_gui_end_popup();
+    void dcad_gui_set_clipboard(const(char)* text);
     int  dcad_gui_checkbox(const(char)* label, int* v);
     int  dcad_gui_input_float(const(char)* label, float* v, float step);
     int  dcad_gui_input_int(const(char)* label, int* v, int step);

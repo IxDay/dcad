@@ -14,7 +14,7 @@ module gui.project;
 
 import std.file : exists, isDir, mkdirRecurse, readText, write, dirEntries, SpanMode;
 import std.json : parseJSON, JSONType;
-import std.path : absolutePath, baseName, buildNormalizedPath, buildPath,
+import std.path : relativePath, absolutePath, baseName, buildNormalizedPath, buildPath,
                   dirName, extension;
 import std.process : execute;
 import std.algorithm.searching : canFind, countUntil, endsWith, startsWith;
@@ -83,7 +83,23 @@ struct Project
             {
                 result.root = parent;
                 if (!isManifestName(file))
+                {
                     requestedSource = file;
+                    // A source inside a project subdirectory belongs to the
+                    // nearest ancestor that carries a project marker.
+                    for (auto dir = parent; dirName(dir) != dir; dir = dirName(dir))
+                    {
+                        bool marked = exists(projectConfigPath(dir));
+                        foreach (legacy; legacyManifestNames)
+                            marked = marked || exists(buildPath(dir, legacy));
+                        if (marked)
+                        {
+                            result.root = dir;
+                            requestedSource = relativePath(resolved, dir);
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -170,12 +186,39 @@ struct Project
         result.entry = scaffold.entry.length ? scaffold.entry : "main.d";
         result.description = scaffold.description;
         result.writeConfigIfMissing();
+        result.writeScaffoldFiles();
         enforce(exists(result.entryPath),
                 "project template is missing entry: " ~ result.entry);
         return result;
     }
 
 private:
+    /// Files every new project gets beside its sources: a `.gitignore` that
+    /// keeps agent state (`.dcad/`) and exports (`out/`) out of version
+    /// control, and a `mise.toml` whose `export` task writes the GLB.
+    void writeScaffoldFiles() const
+    {
+        try
+        {
+            mkdirRecurse(buildPath(root, "out"));
+            write(buildPath(root, ".gitignore"), ".dcad/\nout/\n");
+            immutable stem = name.length ? name : "model";
+            write(buildPath(root, "mise.toml"),
+                "# Project tasks. `mise run export` writes out/" ~ stem
+                ~ ".glb.\n"
+                ~ "# Set DCAD_BIN to the dcad-gui binary when it is not on PATH.\n"
+                ~ "# Options: --shader wood|default, --steps N, --fps F.\n\n"
+                ~ "[tasks.export]\n"
+                ~ "description = \"Export the model to GLB in out/\"\n"
+                ~ "run = '${DCAD_BIN:-dcad-gui} --export out/" ~ stem
+                ~ ".glb --shader wood .'\n");
+        }
+        catch (Exception)
+        {
+            // A read-only project is still a valid project.
+        }
+    }
+
     static bool isManifestName(string name)
     {
         if (name == "config.toml") return true;

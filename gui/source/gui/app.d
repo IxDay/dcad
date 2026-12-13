@@ -9,15 +9,15 @@
 module gui.app;
 
 import std.stdio : stderr, writeln;
-import std.file : getcwd, mkdirRecurse, exists, readText, write, dirEntries,
+import std.file : getcwd, rmdirRecurse, mkdirRecurse, exists, readText, write, dirEntries,
                   SpanMode, isDir, tempDir;
 import std.path : absolutePath, buildPath, baseName, dirName, extension;
 import std.string : toStringz, fromStringz, format, splitLines, startsWith,
-                    endsWith, indexOf, strip, stripRight;
+                    endsWith, indexOf, lastIndexOf, strip, stripRight;
 import std.algorithm.sorting : sort;
 import std.array : array, join;
 import std.conv : to;
-import std.math : cos;
+import std.math : cos, sqrt;
 import std.process : environment;
 import core.thread.osthread : Thread;
 import core.time : dur;
@@ -39,6 +39,10 @@ import bindbc.glfw;
 import bindbc.opengl;
 
 import gui.imgui;
+import gui.dimensions : Element, Box, Gap, gapsBetween, union_, size, formatMm, translated;
+import dcad.occt.topology : dcad_bbox;
+import gui.export_glb : exportGlb, chooseSaveGlb, chooseSaveFile, GlbOptions;
+import gui.export_svg : exportSvg;
 import gui.lsp.bridge : DLspBridge, LspSnapshot;
 import gui.lsp.protocol : LspDiagnostic;
 import gui.viewport : Viewport, ShaderMode;
@@ -51,6 +55,7 @@ import dcad.shape : Shape;
 // it dispatches through a short-lived delegate installed for the session.
 private Viewport g_menuViewport;
 private void delegate() g_newProjectAction;
+private void delegate(int) g_exportAction;
 private bool g_projectLoading;
 
 private struct AgentPromptHistoryContext
@@ -103,6 +108,13 @@ extern(C) void dcad_new_project_callback()
 {
     if (g_projectLoading || g_newProjectAction is null) return;
     g_newProjectAction();
+}
+
+extern(C) void dcad_export_menu_callback(int format)
+{
+    // Format 0 is GLB, 1 is the SVG report.
+    if (g_projectLoading || g_exportAction is null) return;
+    g_exportAction(format);
 }
 
 // Startup opens a real project from the launch directory or the first-run
@@ -317,6 +329,7 @@ private enum iconCrosshair   = "axes";
 private enum iconGrid        = "grid";
 private enum iconWire        = "wire";
 private enum iconSquare      = "ortho";
+private enum iconDims        = "dims";
 private enum iconCheck       = "check";
 private enum iconPlay        = "play";
 private enum iconPause       = "pause";
@@ -344,6 +357,14 @@ private string partSourceFile(string id, string projectRoot)
     // That keeps new projects free of GUI-side naming conventions.
     auto local = buildPath(projectRoot, id ~ ".d");
     if (exists(local)) return id ~ ".d";
+    // Parts of a nested element carry its directory in the id
+    // ("basement/pad-fl"): open that element's assembly.
+    immutable slash = id.lastIndexOf('/');
+    if (slash > 0)
+    {
+        auto assembly = id[0 .. slash] ~ "/assembly.d";
+        if (exists(buildPath(projectRoot, assembly))) return assembly;
+    }
 
     string moduleName;
     if (id.startsWith("leg-"))                   moduleName = "leg";
@@ -445,6 +466,41 @@ private FileIcon fileIcon(string name)
     }
 }
 
+/// Compile and run `projectDir`'s entry file, then write the GLB. Returns the
+/// process exit code.
+private int exportHeadless(string root, string outPath, string projectDir,
+                           GlbOptions glb)
+{
+    Project headless;
+    try
+        headless = Project.open(projectDir);
+    catch (Exception e)
+    {
+        stderr.writeln("cannot open project ", projectDir, ": ", e.msg);
+        return 1;
+    }
+    immutable work = buildPath(tempDir(), "dcad-export-" ~ processId.to!string);
+    mkdirRecurse(work);
+    scope(exit) rmdirRecurse(work);
+    auto exporter = new ScriptHost(work, root, headless.root);
+    auto result = exporter.run(readText(headless.entryPath));
+    if (!result.ok)
+    {
+        stderr.writeln("run failed: ", result.error);
+        return 1;
+    }
+    auto err = outPath.endsWith(".svg")
+        ? exportSvg(exporter, result.shape, outPath, headless.name)
+        : exportGlb(exporter, result.shape, outPath, glb);
+    if (err.length)
+    {
+        stderr.writeln("GLB export failed: ", err);
+        return 1;
+    }
+    writeln("wrote ", absolutePath(outPath));
+    return 0;
+}
+
 void main(string[] args)
 {
     // All runtime files live beside the released binary. In a source checkout
@@ -459,6 +515,30 @@ void main(string[] args)
     {
         write(smokeFile, root);
         return;
+    }
+
+    // Headless export: `dcad-gui --export <out.glb> [project-dir]` compiles
+    // and runs the project, writes the GLB and exits without opening a
+    // window. The project's `mise run export` task calls this.
+    if (args.length > 2 && args[1] == "--export")
+    {
+        import core.stdc.stdlib : exit;
+        // Optional: --shader wood|default, --steps N, --fps F, then the project.
+        GlbOptions glb;
+        string projectDir = getcwd();
+        for (size_t i = 3; i < args.length; ++i)
+        {
+            if (args[i] == "--shader" && i + 1 < args.length)
+                glb.wood = args[++i] == "wood";
+            else if (args[i] == "--steps" && i + 1 < args.length)
+                glb.steps = args[++i].to!int;
+            else if (args[i] == "--fps" && i + 1 < args.length)
+                glb.fps = args[++i].to!float;
+            else
+                projectDir = args[i];
+        }
+        immutable code = exportHeadless(root, args[2], projectDir, glb);
+        exit(code);
     }
 
     // Project handler: `dcad-gui <project-dir|.dcad.toml|source.d>` opens a
@@ -938,6 +1018,24 @@ void main(string[] args)
     bool[string] folderOpen;
     folderOpen[""] = true;
 
+    /// Right-click menu for the Explorer row just drawn: copy its path.
+    void pathContextMenu(string absPath, string key)
+    {
+        if (dcad_gui_begin_item_context(("##ctx-" ~ key).toStringz) == 0)
+            return;
+        if (dcad_gui_selectable("Copy path", 0) != 0)
+        {
+            dcad_gui_set_clipboard(absPath.toStringz);
+            status = "Copied " ~ absPath;
+        }
+        if (dcad_gui_selectable("Copy relative path", 0) != 0)
+        {
+            dcad_gui_set_clipboard((key.length ? key : ".").toStringz);
+            status = "Copied " ~ (key.length ? key : ".");
+        }
+        dcad_gui_end_popup();
+    }
+
     void drawFileTree(string absDir, string relDir)
     {
         FileEntry[] entries;
@@ -957,10 +1055,12 @@ void main(string[] args)
             if (e.isDir)
             {
                 int open = folderOpen.get(key, false) ? 1 : 0;
-                if (dcad_gui_tree_node_icon(
+                immutable nodeOpen = dcad_gui_tree_node_icon(
                         key.toStringz, e.name.toStringz, &open,
                         iconTexture(open != 0 ? iconFolderOpen : iconFolder),
-                        px(16), px(16)) != 0)
+                        px(16), px(16)) != 0;
+                pathContextMenu(e.path, key);
+                if (nodeOpen)
                 {
                     folderOpen[key] = true;
                     drawFileTree(e.path, key);
@@ -994,6 +1094,7 @@ void main(string[] args)
                         status = "Cannot open " ~ key;
                     }
                 }
+                pathContextMenu(e.path, key);
             }
         }
     }
@@ -1019,6 +1120,9 @@ void main(string[] args)
     // Animation state. Parts are meshed once; each frame only updates a
     // per-part translation uniform, so playback is independent of OCCT.
     bool hasAnimation;
+    bool showDims;                // "Dimensions" overlay toggle
+    Element[] dimElements;        // element boxes at rest, for the overlay
+    double[] poseOffsets;         // current per-part offsets (3 per part)
     bool animPlaying;
     double animTime;              // seconds into the current cycle
     float animFps = 10.0f;        // OpenSCAD-style animation settings
@@ -1059,6 +1163,24 @@ void main(string[] args)
                     cast(const(void)*)&currentShape.native(), deflection);
                 status = "OK - " ~ tris.to!string ~ " triangles";
             }
+            dimElements = null;
+            poseOffsets = null;
+            if (hasAnimation)
+            {
+                foreach (i; 0 .. count)
+                {
+                    auto p = host.animPartShape(i);
+                    if (p is null) continue;
+                    double[6] b;
+                    dcad_bbox(p, b.ptr);
+                    auto name = host.animPartName(i);
+                    dimElements ~= Element(name.length ? name
+                        : "Part " ~ (i + 1).to!string, b);
+                }
+            }
+            else
+                dimElements ~= Element(baseName(currentFile),
+                                       currentShape.bounds());
             lastError = null;
             showError = false;
         }
@@ -1139,7 +1261,7 @@ void main(string[] args)
                 dcad_gui_spacing();
                 immutable elapsed = cast(float)(glfwGetTime() - started);
                 immutable fraction = 0.5f - 0.45f * cos(elapsed * 3.0f);
-                dcad_gui_progress_bar(fraction, -1f, px(22),
+                dcad_gui_progress_bar_follow(fraction, -1f, px(22),
                                       "Compiling sources".toStringz);
                 dcad_gui_spacing();
                 dcad_gui_text_wrapped(
@@ -1221,6 +1343,44 @@ void main(string[] args)
     g_newProjectAction = &createNewProject;
     scope(exit) g_newProjectAction = null;
 
+    /// File > Export > GLB / SVG report: ask for a file name (default
+    /// out/<project>.<ext>) and write the last run's model.
+    void exportAction(int format)
+    {
+        if (currentShape is null)
+        {
+            status = "Nothing to export: run the project first";
+            return;
+        }
+        immutable outDir = buildPath(project.root, "out");
+        try mkdirRecurse(outDir);
+        catch (Exception) {}
+        immutable svg = format == 1;
+        auto chosen = svg
+            ? chooseSaveFile(outDir, project.name, ".svg", "Export SVG report")
+            : chooseSaveGlb(outDir, project.name);
+        if (chosen is null) return;
+        string err;
+        if (svg)
+            err = exportSvg(host, currentShape, chosen, project.name);
+        else
+        {
+            GlbOptions glb;
+            glb.wood = viewport.currentShaderMode == ShaderMode.wood;
+            glb.steps = animSteps;
+            glb.fps = animFps;
+            err = exportGlb(host, currentShape, chosen, glb);
+        }
+        status = err.length ? "Export failed: " ~ err : "Exported " ~ chosen;
+        if (err.length) { lastError = err; showError = true; }
+        lastFrameTime = glfwGetTime();
+    }
+    g_exportAction = &exportAction;
+    scope(exit) g_exportAction = null;
+    dcad_set_export_callback(&dcad_export_menu_callback);
+
+    bool agentWasBusy;
+
     // --- Main loop --------------------------------------------------------
     while (glfwWindowShouldClose(window) == 0)
     {
@@ -1255,6 +1415,22 @@ void main(string[] args)
                 }
             }
         }
+        // When the agent finishes a turn that changed files, reload the open
+        // file and restart the script (and its animation) from the start.
+        // The open file is main.d unless the user switched to another one.
+        immutable agentBusyNow = agent.busy;
+        if (agentWasBusy && !agentBusyNow && agent.hasPatch)
+        {
+            immutable path = buildPath(projectRoot, currentFile);
+            if (exists(path))
+            {
+                auto refreshed = readText(path);
+                dcad_textedit_set_text(editor, refreshed.toStringz);
+                lsp.changeDocument(currentFile, refreshed);
+            }
+            runWithLoading();
+        }
+        agentWasBusy = agentBusyNow;
         lsp.drain(lspSnapshot);
         immutable markerText = lspMarkerText(lspSnapshot.diagnostics,
                                              projectRoot, currentFile);
@@ -1975,6 +2151,11 @@ void main(string[] args)
                                  viewport.orthographicEnabled()))
                 viewport.setOrthographic(!viewport.orthographicEnabled());
             dcad_gui_same_line();
+            if (toggleIconButton(iconDims,
+                    "Dimensions: element sizes and gaps between elements (mm)",
+                    showDims))
+                showDims = !showDims;
+            dcad_gui_same_line();
             dcad_gui_set_next_item_width(px(110));
             if (dcad_gui_slider_float("Deflection", &deflection, 0.05f, 5.0f) != 0 &&
                 currentShape !is null)
@@ -2086,8 +2267,9 @@ void main(string[] args)
                     animTime += now - lastFrameTime;
                 while (animTime >= cycle)
                     animTime -= cycle;
-                viewport.setOffsets(host.animPose(animTime / cycle,
-                                                  host.animPartCount()));
+                poseOffsets = host.animPose(animTime / cycle,
+                                            host.animPartCount());
+                viewport.setOffsets(poseOffsets);
             }
             lastFrameTime = now;
 
@@ -2108,6 +2290,84 @@ void main(string[] args)
                 dcad_gui_overlay_text(lx, ly, label.text.toStringz,
                                       label.color[0], label.color[1],
                                       label.color[2], 1);
+            }
+
+            if (showDims && dimElements.length)
+            {
+                // Boxes follow the animation: add the part's current offset.
+                Element[] posed;
+                foreach (i, e; dimElements)
+                {
+                    auto box = e.box;
+                    if (hasAnimation && poseOffsets.length >= (i + 1) * 3)
+                        box = translated(box, poseOffsets[i * 3],
+                                         poseOffsets[i * 3 + 1],
+                                         poseOffsets[i * 3 + 2]);
+                    posed ~= Element(e.name, box);
+                }
+                immutable cw = ix1 - ix0;
+                immutable ch = iy1 - iy0;
+                bool toScreen(double[3] p, ref float sx, ref float sy)
+                {
+                    float nx, ny;
+                    if (!viewport.projectWorld(
+                            [cast(float) p[0], cast(float) p[1],
+                             cast(float) p[2]], nx, ny))
+                        return false;
+                    sx = ix0 + nx * cw;
+                    sy = iy0 + ny * ch;
+                    return true;
+                }
+                void dimLine(double[3] a, double[3] b, string label,
+                             float r, float g, float bl)
+                {
+                    float ax, ay, bx, by;
+                    if (!toScreen(a, ax, ay) || !toScreen(b, bx, by)) return;
+                    dcad_gui_overlay_line(ax, ay, bx, by, r, g, bl, 1, 2);
+                    // End ticks perpendicular to the line.
+                    immutable dx = bx - ax;
+                    immutable dy = by - ay;
+                    immutable len = sqrt(dx * dx + dy * dy);
+                    if (len > 1)
+                    {
+                        immutable nxp = -dy / len * px(4);
+                        immutable nyp = dx / len * px(4);
+                        dcad_gui_overlay_line(ax - nxp, ay - nyp, ax + nxp,
+                                              ay + nyp, r, g, bl, 1, 2);
+                        dcad_gui_overlay_line(bx - nxp, by - nyp, bx + nxp,
+                                              by + nyp, r, g, bl, 1, 2);
+                    }
+                    dcad_gui_overlay_text((ax + bx) / 2 - px(14),
+                                          (ay + by) / 2 - px(8),
+                                          label.toStringz, r, g, bl, 1);
+                }
+                // Gaps between elements (blue).
+                foreach (gap; gapsBetween(posed))
+                    dimLine(gap.from, gap.to, formatMm(gap.distance),
+                            0.0f, 0.40f, 0.80f);
+                // Each element's own size (grey): width x depth x height.
+                if (posed.length > 1)
+                    foreach (e; posed)
+                    {
+                        float sx, sy;
+                        double[3] c = [(e.box[0] + e.box[3]) / 2,
+                                       (e.box[1] + e.box[4]) / 2,
+                                       e.box[5]];
+                        if (toScreen(c, sx, sy))
+                            dcad_gui_overlay_text(sx - px(30), sy - px(6),
+                                (formatMm(size(e.box, 0)) ~ " x "
+                                 ~ formatMm(size(e.box, 1)) ~ " x "
+                                 ~ formatMm(size(e.box, 2))).toStringz,
+                                0.30f, 0.30f, 0.30f, 1);
+                    }
+                // Overall size along three edges of the bounding box (red).
+                auto all = union_(posed);
+                dimLine([all[0], all[1], all[2]], [all[3], all[1], all[2]],
+                        formatMm(size(all, 0)), 0.75f, 0.15f, 0.15f);
+                dimLine([all[3], all[1], all[2]], [all[3], all[4], all[2]],
+                        formatMm(size(all, 1)), 0.75f, 0.15f, 0.15f);
+                dimLine([all[0], all[1], all[2]], [all[0], all[1], all[5]],
+                        formatMm(size(all, 2)), 0.75f, 0.15f, 0.15f);
             }
 
             // Parts list: a transparent overlay on the render, with no pane,

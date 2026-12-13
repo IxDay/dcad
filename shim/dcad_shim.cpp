@@ -25,6 +25,19 @@
 #include <GProp_GProps.hxx>
 #include <Standard_Failure.hxx>
 #include <STEPControl_Writer.hxx>
+#include <BRepMesh_IncrementalMesh.hxx>
+#include <RWGltf_CafWriter.hxx>
+#include <RWMesh_CoordinateSystem.hxx>
+#include <TCollection_AsciiString.hxx>
+#include <TCollection_ExtendedString.hxx>
+#include <TColStd_IndexedDataMapOfStringString.hxx>
+#include <TDF_Label.hxx>
+#include <TDataStd_Name.hxx>
+#include <TDocStd_Document.hxx>
+#include <XCAFDoc_DocumentTool.hxx>
+#include <XCAFDoc_ShapeTool.hxx>
+#include <XCAFDoc_ColorTool.hxx>
+#include <Quantity_Color.hxx>
 #include <Message.hxx>
 #include <Message_Messenger.hxx>
 #include <TopExp.hxx>
@@ -274,6 +287,42 @@ extern "C" int dcad_guarded_step_write(const void *shape, const char *path)
             throw Standard_Failure("STEP transfer failed");
         if (writer.Write(path) != IFSelect_RetDone)
             throw Standard_Failure("STEP write failed");
+    }) ? 0 : -1;
+}
+
+/* Binary glTF. Each shape becomes a named node under the document root.
+ * Units are converted from millimetres to metres and the model from the
+ * CAD Z-up frame to glTF's Y-up. */
+extern "C" int dcad_guarded_glb_write(const void **shapes, const char **names,
+                                      const double *rgb, int n, const char *path)
+{
+    return guarded([&] {
+        Handle(TDocStd_Document) doc =
+            new TDocStd_Document(TCollection_ExtendedString("BinXCAF"));
+        Handle(XCAFDoc_ShapeTool) tool =
+            XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+        Handle(XCAFDoc_ColorTool) colors =
+            XCAFDoc_DocumentTool::ColorTool(doc->Main());
+        for (int i = 0; i < n; ++i)
+        {
+            const TopoDS_Shape &shape = shape_of(shapes[i]);
+            BRepMesh_IncrementalMesh mesher(shape, 0.1, false, 0.5, true);
+            TDF_Label label = tool->AddShape(shape, false);
+            if (rgb) /* sRGB 0..1, three doubles per shape */
+                colors->SetColor(label,
+                    Quantity_Color(rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2],
+                                   Quantity_TOC_sRGB),
+                    XCAFDoc_ColorSurf);
+            if (names && names[i] && *names[i])
+                TDataStd_Name::Set(label, TCollection_ExtendedString(names[i]));
+        }
+        RWGltf_CafWriter writer(TCollection_AsciiString(path), true);
+        writer.ChangeCoordinateSystemConverter().SetInputLengthUnit(0.001);
+        writer.ChangeCoordinateSystemConverter().SetInputCoordinateSystem(
+            RWMesh_CoordinateSystem_Zup);
+        TColStd_IndexedDataMapOfStringString info;
+        if (!writer.Perform(doc, info, Message_ProgressRange()))
+            throw Standard_Failure("glTF export failed");
     }) ? 0 : -1;
 }
 

@@ -22,6 +22,8 @@ import std.path : buildPath, dirName, baseName;
 import std.process : Config, execute, environment;
 import std.regex : ctRegex, matchFirst, replaceFirst;
 import std.algorithm.sorting : sort;
+import std.algorithm.searching : canFind, startsWith;
+import std.path : dirSeparator;
 import std.string : replace, toStringz, fromStringz, strip;
 import std.conv : to;
 import gui.platform : DynamicLibrary, sharedLibraryExtension, pluginLinkArgs;
@@ -34,7 +36,7 @@ import dcad.shape : Shape;
 import dcad.dsl.workplane : Workplane;
 import dcad.dsl.selector : FaceSelector, EdgeSelector;
 import dcad.occt.types : TopAbs_ShapeEnum;
-import dcad.occt.topology : dcad_shape_clone, dcad_shape_free;
+import dcad.occt.topology : TopoDS_Shape, dcad_shape_clone, dcad_shape_free;
 import core.stdc.stdlib : malloc, free;
 import core.stdc.string : memcpy;
 import std.math : abs, sqrt, PI, sin, cos, floor, ceil;
@@ -59,6 +61,23 @@ private Shape toShape(T)(T value) {
         return value.shape;
     else
         static assert(0, "result must be a Shape or a Workplane");
+}
+
+extern(C) int dcad_make_compound(const(void)** shapes, int n, void** out_);
+
+/// The parts of an element as one compound, for modules that only list parts.
+private Shape partsShape(Parts)(Parts parts) {
+    const(void)*[] ptrs;
+    foreach (p; parts) {
+        auto s = toShape(p.shape);
+        ptrs ~= cast(const(void)*) &s.native();
+    }
+    void* result;
+    if (dcad_make_compound(ptrs.ptr, cast(int) ptrs.length, &result) != 0)
+        throw new Exception("could not combine the parts");
+    auto shape = new Shape(*cast(TopoDS_Shape*) result);
+    dcad_shape_free(result);
+    return shape;
 }
 
 private string partLabel(T)(ref T part) {
@@ -185,14 +204,18 @@ private string moduleBodyEnd(string modName)
     return "        import " ~ modName ~ ";\n" ~ q"MOD_BODY_END
         static if (__traits(compiles, dcadParts()) && __traits(compiles, dcadPoses()))
             captureAnimation(dcadParts(), dcadPoses());
+        else static if (__traits(compiles, dcadParts()))
+            captureAnimation(dcadParts(), (double[3][string][]).init);
 
         Shape finalShape;
         static if (__traits(compiles, dcadMain()))
             finalShape = toShape(dcadMain());
         else static if (__traits(compiles, build()))
             finalShape = toShape(build());
+        else static if (__traits(compiles, dcadParts()))
+            finalShape = partsShape(dcadParts());
         else
-            static assert(0, "Module script must expose Shape dcadMain() or Shape build()");
+            static assert(0, "Module script must expose Shape dcadMain(), Shape build() or dcadParts()");
         return cast(void*) dcad_shape_clone(&finalShape.native());
     }
     catch (Throwable t)
@@ -409,8 +432,17 @@ public:
         importPaths = [scriptDir];
         if (exists(scriptDir))
         {
-            foreach (entry; dirEntries(scriptDir, "*.d", SpanMode.shallow))
+            // Every module of the project, including subdirectories such as
+            // `basement/assembly.d`: LDC links only the files it is handed.
+            // Hidden folders (.dcad agent state) and out/ exports are skipped.
+            foreach (entry; dirEntries(scriptDir, "*.d", SpanMode.depth))
+            {
+                immutable rel = entry.name[scriptDir.length .. $];
+                if (rel.canFind(dirSeparator ~ ".") ||
+                    rel.startsWith(dirSeparator ~ "out" ~ dirSeparator))
+                    continue;
                 extraSources ~= entry.name;
+            }
             extraSources.sort();
         }
         buildLinkArgs();
@@ -719,6 +751,7 @@ public:
         auto fn = cast(Fn) lib.symbol("dcad_anim_pose");
         if (fn is null) return null;
         auto offsets = new double[count * 3];
+        offsets[] = 0.0;
         fn(t, offsets.ptr);
         return offsets;
     }

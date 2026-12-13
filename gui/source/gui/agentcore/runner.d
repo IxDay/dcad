@@ -48,12 +48,44 @@ private string platformName()
  */
 string agentSystemPrompt(string projectRoot)
 {
+    return agentBasePrompt(projectRoot) ~ projectInstructions(projectRoot);
+}
+
+/// The project's own `AGENTS.md` (layout conventions, element tree), appended
+/// to the system prompt so the model follows the project's structure. Capped
+/// so a huge file cannot crowd out the conversation.
+private string projectInstructions(string projectRoot)
+{
+    import std.file : exists, readText;
+    import std.path : buildPath;
+    enum size_t limit = 24_000;
+    if (!projectRoot.length) return "";
+    immutable path = buildPath(projectRoot, "AGENTS.md");
+    try
+    {
+        if (!exists(path)) return "";
+        auto text = readText(path);
+        if (text.length > limit) text = text[0 .. limit] ~ "\n[truncated]";
+        return "\n\nProject instructions (AGENTS.md):\n" ~ text;
+    }
+    catch (Exception)
+        return "";
+}
+
+private string agentBasePrompt(string projectRoot)
+{
     return "You are dcad's embedded coding agent. Work only inside the open "
         ~ "project. Prefer exact edits and explain changes briefly. "
         ~ "Coordinate system: +X right, +Y back (depth), +Z up; units are "
         ~ "millimetres. The viewport labels the axes +X/-X, +Y/-Y and "
         ~ "+Z/-Z, so use those names and directions when describing "
-        ~ "geometry."
+        ~ "geometry. Keep the project root clean: put scratch files, Python "
+        ~ "helper scripts and intermediate data in .dcad/work (also "
+        ~ "$DCAD_WORK in shell commands), never in the project root; "
+        ~ "exported models go in out/. Every subdirectory is an element: give "
+        ~ "its assembly.d a `NamedPart[] dcadParts()` (and optionally "
+        ~ "`Shape build()`) so it can be run on its own and its parts "
+        ~ "get dimensions."
         ~ "\n\nHere is some useful information about the environment you "
         ~ "are running in:\n<env>\n  Working directory: " ~ projectRoot
         ~ "\n  Workspace root folder: " ~ projectRoot
