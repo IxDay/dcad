@@ -16,7 +16,7 @@ import std.path : absolutePath, buildPath, baseName, dirName, extension;
 import std.string : toStringz, fromStringz, format, splitLines, startsWith,
                     endsWith, indexOf, lastIndexOf, strip, stripRight;
 import std.algorithm.sorting : sort;
-import std.array : array, join;
+import std.array : array, join, split;
 import std.conv : to;
 import std.math : cos, sqrt;
 import std.process : environment;
@@ -358,12 +358,16 @@ private string partSourceFile(string id, string projectRoot)
     // That keeps new projects free of GUI-side naming conventions.
     auto local = buildPath(projectRoot, id ~ ".d");
     if (exists(local)) return id ~ ".d";
-    // Parts of a nested element carry its directory in the id
-    // ("basement/pad-fl"): open that element's assembly.
-    immutable slash = id.lastIndexOf('/');
-    if (slash > 0)
+    // Parts of a nested element carry its path in the id
+    // ("foundation/fl/concrete"): open the deepest leaf file or element
+    // assembly that exists along that path.
+    auto segments = id.split('/');
+    for (size_t n = segments.length; n >= 1 && segments.length > 1; --n)
     {
-        auto assembly = id[0 .. slash] ~ "/assembly.d";
+        immutable prefix = segments[0 .. n].join("/");
+        if (n == segments.length && exists(buildPath(projectRoot, prefix ~ ".d")))
+            return prefix ~ ".d";
+        auto assembly = prefix ~ "/assembly.d";
         if (exists(buildPath(projectRoot, assembly))) return assembly;
     }
 

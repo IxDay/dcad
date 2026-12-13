@@ -5,43 +5,68 @@ right, +Y back (depth), +Z up.
 
 ## The idea: a tree of elements
 
-The model is a **tree of elements**. An element is a directory. A leaf element
-is one shape; every other element **assembles its sub-elements** into a bigger
-structure, and its parent assembles it in turn:
+The model is a **tree of elements**. An element is a directory. A leaf shape is
+one file; every directory **assembles its children** into a bigger structure,
+and its parent assembles it in turn. Each level only knows its direct children.
 
 ```
-main.d                  root: assembles the top-level elements
-utils.d                 shared helpers (blocks, compound, prefixed, shifted, assemble)
-basement/               element: a course of concrete pads
-  dimensions.d            every number of this element, in mm
-  concrete.d              leaf shape: one block              (runnable)
-  assembly.d              assembles the blocks into pads     (runnable)
-floor/                  element: rim joists, joists, deck
+main.d                  entry point: runs the root element + its motion
+shed.d                  root element: assembles the top-level directories
+motion.d                root motion: combines the children's motions
+utils.d                 shared helpers (block, compound, prefixed, shifted, ...)
+foundation/             element: REPEATS the basement at the four corners
   dimensions.d
-  joist.d
   assembly.d
-  frame/                sub-element: a directory inside an element
-    dimensions.d
-    assembly.d
+  motion.d
+basement/               element: ONE pad
+  dimensions.d
+  concrete.d              leaf: one block      (runnable alone)
+  membrane.d              leaf: the membrane   (runnable alone)
+  plank.d                 leaf: the plank      (runnable alone)
+  assembly.d              ONE pad, all leaves  (runnable alone)
+  motion.d                how one pad comes apart (runnable alone)
 ```
 
-A directory inside an element is a sub-element, with exactly the same layout.
-Nest as deep as the structure needs; each level only knows its direct children.
+A parent imports its children's `assembly.d` and `motion.d`; nothing else
+imports them. A directory may also contain sub-directories with the same
+layout (module path `parent.child.assembly`).
+
+## The three rules (always apply them)
+
+1. **An element is ONE thing; repetition happens one level up.** An element's
+   `assembly.d` builds a single instance. If a pad, joist, stud or window must
+   appear four, twelve or thirty times, the **parent** element places the child
+   that many times (with `prefixed` and `shifted`). Never loop over positions
+   inside the child. If you find yourself writing a loop of placements in an
+   element that is also meant to be a unit, split it: make the unit a child
+   directory and loop in the new parent.
+2. **Everything is visible by itself.** Every `.d` file that builds geometry
+   is runnable alone and shows that piece at its real size: a plank file shows
+   one plank, the membrane file shows just the membrane, `assembly.d` shows
+   the pieces assembled. Leaf files model their piece at the origin; only the
+   assembly decides where it sits.
+3. **Every directory has a `motion.d`.** It describes how that element comes
+   apart (a take-apart loop): its own parts separate, and its children's
+   motions are combined. Running `motion.d` shows the animation of that
+   element alone. The root has one too (`motion.d` beside `main.d`).
 
 ## Files of an element (directory `<name>/`)
 
 | File | Role | Module name |
 |---|---|---|
-| `dimensions.d` | The numbers: sizes, offsets, spacing. Nothing else reads a literal. | `<name>.dimensions` |
-| `<leaf>.d` | One shape builder per kind of piece (`joist.d`, `concrete.d`). | `<name>.<leaf>` |
-| `assembly.d` | Assembles the leaves and child elements. | `<name>.assembly` |
+| `dimensions.d` | The numbers: sizes, offsets, spacing. Nothing else holds a literal. | `<name>.dimensions` |
+| `<leaf>.d` | One shape builder per kind of piece, at the origin, with `build()`. | `<name>.<leaf>` |
+| `assembly.d` | ONE instance of the element: its leaves and/or child elements. | `<name>.assembly` |
+| `motion.d` | The take-apart keyframes of the element. | `<name>.motion` |
 
 For a nested element the module path follows the directories:
 `floor/frame/assembly.d` is `module floor.frame.assembly;`.
+Every `.d` file starts with a `module` declaration matching its path; all
+directories are compiled automatically (hidden folders and `out/` are skipped).
 
-Every `.d` file must start with a `module` declaration matching its path, and
-every directory of `.d` files is compiled automatically (hidden folders and
-`out/` are skipped).
+**Frame:** every element is modelled with its origin at the front-left-bottom
+corner of its main body. Thin accessories (membranes, flashings) may extend into
+negative coordinates. The parent places the element.
 
 ## Code contract
 
@@ -52,102 +77,142 @@ module basement.dimensions;
 enum double blockLength = 400.0;   // along X
 enum double blockWidth  = 200.0;   // along Y
 enum double blockHeight = 200.0;   // along Z
-enum double basementTop = blockHeight;   // where the next layer lands
+enum double plankZ      = blockHeight + 3.0;   // where the plank sits
+enum double basementTop = plankZ + 27.0;       // where the next layer lands
 ```
 
-**Leaf file** — builds one `Shape`, and has a `build()` so it can be run alone:
+**Leaf file** — one `Shape` at the origin, plus `build()` so it runs alone:
 
 ```d
-module basement.concrete;
+module basement.plank;
 import dcad.shape : Shape;
 import utils : block;
-import basement.dimensions : blockLength, blockWidth, blockHeight;
+import basement.dimensions : plankLength, plankWidth, plankThickness;
 
-Shape concreteBlock(double x, double y)
-{
-    return block(x, y, 0, x + blockLength, y + blockWidth, blockHeight);
-}
+Shape douglasPlank() { return block(0, 0, 0, plankLength, plankWidth, plankThickness); }
 
-/// Run this file on its own.
-Shape build() { return concreteBlock(0, 0); }
+/// Run this file on its own: the plank at its real size.
+Shape build() { return douglasPlank(); }
 ```
 
-**`assembly.d`** — returns the element's parts in the element's own frame and is
-runnable on its own:
+**`assembly.d`** — ONE instance. `parts()` is what the parent imports;
+`build()` and `dcadParts()` make the file runnable:
 
 ```d
 module basement.assembly;
 import dcad.shape : Shape;
-import utils : NamedPart, assemble;
+import utils : NamedPart, moved, assemble;
 
-/// Parts in this element's frame. Ids are unique inside the element.
+NamedPart[] parts()
+{
+    return [
+        NamedPart("concrete", "Concrete block", concreteBlock(), "concrete"),
+        NamedPart("plank", "Douglas plank", moved(douglasPlank(), 0, 0, plankZ), "wood"),
+    ];
+}
+
+Shape build() { return assemble(parts()); }
+NamedPart[] dcadParts() { return parts(); }
+```
+
+Ids are short and unique inside the element (`concrete`, `plank`); names are
+human. The optional fourth field is the material (see Materials).
+
+**`motion.d`** — keyframes in the element's own ids, built with `splitLoop`:
+
+```d
+module basement.motion;
+import utils : NamedPart, Pose, splitLoop;
+import basement.assembly : basementParts = parts;
+
+Pose[] poses()                       // what a parent imports
+{
+    Pose closed, exploded;
+    foreach (i, part; basementParts())
+    {
+        closed[part.id]   = [0.0, 0.0, 0.0];
+        exploded[part.id] = [0.0, 0.0, i * 90.0];     // offsets in mm
+    }
+    return splitLoop(closed, exploded);   // closed, hold, exploded, hold, closed
+}
+
+NamedPart[] dcadParts() { return basementParts(); }   // makes it runnable
+Pose[] dcadPoses() { return poses(); }
+```
+
+Every motion has exactly 5 frames (`splitLoop`), so motions combine
+frame-by-frame.
+
+**A parent repeating and assembling children** (`foundation/assembly.d`):
+
+```d
+module foundation.assembly;
+import utils : NamedPart, assemble, prefixed, shifted;
+import basement.assembly : basementParts = parts;   // rename: every child has `parts`
+
 NamedPart[] parts()
 {
     NamedPart[] result;
-    foreach (pad; pads())
-        result ~= NamedPart(pad.id, pad.name, concreteBlock(pad.x, pad.y));
+    foreach (corner; corners())                     // repetition lives HERE
+        result ~= shifted(prefixed(corner.tag, basementParts()), corner.x, corner.y, 0);
     return result;
 }
-
-Shape build() { return assemble(parts()); }          // run this file alone
-NamedPart[] dcadParts() { return parts(); }          // shown with dimensions
+Shape build() { return assemble(parts()); }
+NamedPart[] dcadParts() { return parts(); }
 ```
 
-`parts()` is the name a parent imports. `build()` and `dcadParts()` make the
-file runnable: press Run on it to see just this element. `build()` alone is
-enough for a leaf.
+- `prefixed("fl", parts)` turns `concrete` into `fl/concrete` so ids stay
+  unique across the tree; clicking a part opens the nearest file for its path.
+- `shifted(parts, dx, dy, dz)` places the child in the parent's frame. Offsets
+  come from a `dimensions.d` (the parent's, or the child's top face), never a
+  magic number.
+- Import selectively and rename (`parts` → `basementParts`).
 
-**A parent assembling children** (`main.d` or a parent's `assembly.d`):
+**A parent's `motion.d`** combines its children (`prefixedPoses` matches
+`prefixed`) and may slide whole children (`slidePoses`):
 
 ```d
-import utils : NamedPart, assemble, prefixed, shifted;
-import basement.assembly : basementParts = parts;   // rename: every child has `parts`
-import floor.assembly : floorParts = parts;
-import basement.dimensions : basementTop;
-
-NamedPart[] shedParts()
+Pose[] poses()
 {
-    NamedPart[] result;
-    result ~= shifted(prefixed("basement", basementParts()), 0, 0, 0);
-    result ~= shifted(prefixed("floor", floorParts()), 0, 0, basementTop);
-    return result;
+    Pose[][] motions;
+    foreach (corner; corners())
+    {
+        motions ~= prefixedPoses(corner.tag, basementPoses());
+        motions ~= slidePoses(prefixed(corner.tag, basementParts()), dx, dy, 0);
+    }
+    return combinePoses(motions);        // offsets of the same id add up
 }
 ```
 
-- `prefixed("child", parts)` turns id `pad-fl` into `child/pad-fl`, so ids stay
-  unique in the whole tree and clicking the part opens `child/assembly.d`.
-- `shifted(parts, dx, dy, dz)` moves a child into the parent's frame. Every
-  element is modelled with its origin at its **front, left, bottom** corner and
-  placed by its parent. The offset comes from the parent's or the child's
-  `dimensions.d` (for example the child below's top face), never a magic number.
-- Import selectively and rename (`parts` → `basementParts`) to avoid clashes.
-
-**Root `main.d`** also exposes the model to the viewer:
+**Root** — `shed.d` (module `shed`) assembles the top level with `shedParts()`;
+`main.d` just exposes it to the viewer:
 
 ```d
-Shape dcadMain()         { return assemble(shedParts()); }
-NamedPart[] dcadParts()  { return shedParts(); }          // part list
-Pose[] dcadPoses()       { ... }   // optional take-apart animation
+Shape dcadMain()         { return build(); }
+NamedPart[] dcadParts()  { return shedParts(); }
+Pose[] dcadPoses()       { return poses(); }      // from the root motion.d
 ```
-
-`dcadPoses()` returns keyframes: each is `double[3][string]` mapping a part id
-(the *prefixed* id) to a `[dX, dY, dZ]` offset. Keep first and last frames
-equal for a seamless loop.
 
 ## Creating a new element — checklist
 
 1. Make the directory `<name>/` (lower-case, singular, one word if possible).
 2. `dimensions.d` first: all sizes and the surface the next layer lands on.
-3. One leaf file per kind of piece, each with `build()`.
-4. `assembly.d` with `parts()`, `build()`, `dcadParts()`; ids are short and
-   stable (`pad-fl`), names are human (`Front left pad`).
-5. Add the element to its parent's parts function with `prefixed` and `shifted`.
-6. Nothing outside the element duplicates its numbers: import from its
-   `dimensions.d`.
-7. Run the leaf, then `assembly.d`, then `main.d` — each must run on its own.
+3. One leaf file per kind of piece, at the origin, each with `build()` that
+   shows just that piece.
+4. `assembly.d`: ONE instance, with `parts()`, `build()`, `dcadParts()`. If the
+   thing repeats, it does not repeat here: create the parent that repeats it.
+5. `motion.d`: `poses()` (5 frames via `splitLoop`), plus `dcadParts()` and
+   `dcadPoses()`.
+6. Add the element to its parent's `assembly.d` with `prefixed` and `shifted`,
+   and to its parent's `motion.d` with `prefixedPoses` / `combinePoses`.
+7. Nothing outside the element duplicates its numbers: import `dimensions.d`.
+8. Run every file: each leaf, `assembly.d`, `motion.d`, then `main.d`. Each
+   must show its own piece and none may fail.
 
 ## Rules
 
+- Never rename or drop `parts()`, `build()`, `dcadParts()`, `poses()`,
+  `dcadPoses()`: the viewer, the parent and the export need these names.
 - Keep files small and named for what they build; numbers live in
   `dimensions.d`.
 - Never change `utils.d` signatures; extend it only if no helper fits.
@@ -164,7 +229,7 @@ equal for a seamless loop.
 its own look in the viewport and in the GLB export:
 
 ```d
-NamedPart("pad-fl", "Front left block", concreteBlock(x, y), "concrete")
+NamedPart("concrete", "Concrete block", concreteBlock(), "concrete")
 ```
 
 Presets: `concrete`, `bitumen` (damp-proof course), `wood`, `pine`, `steel`,

@@ -94,3 +94,96 @@ struct NamedPart
     /// Optional look: a preset ("concrete", "bitumen", "wood", "steel", ...) or "#rrggbb".
     string material;
 }
+
+/// Prefix every part id with its element name: "pad-fl" -> "basement/pad-fl".
+/// A parent does this when it takes a child's parts, so ids stay unique across
+/// the whole tree and the GUI can open the child's assembly.d from the id.
+NamedPart[] prefixed(string element, NamedPart[] parts)
+{
+    NamedPart[] result;
+    foreach (part; parts)
+        result ~= NamedPart(element ~ "/" ~ part.id, part.name, part.shape,
+                           part.material);
+    return result;
+}
+
+/// Move a child's parts into the parent's frame. Every element is modelled in
+/// its own frame (origin = front, left, bottom corner of its main body); the
+/// parent offsets it.
+NamedPart[] shifted(NamedPart[] parts, double dx, double dy, double dz)
+{
+    NamedPart[] result;
+    foreach (part; parts)
+        result ~= NamedPart(part.id, part.name, moved(part.shape, dx, dy, dz),
+                           part.material);
+    return result;
+}
+
+/// The parts of an element as one compound: what `build()` returns.
+Shape assemble(NamedPart[] parts)
+{
+    Shape[] shapes;
+    foreach (part; parts)
+        shapes ~= part.shape;
+    return compound(shapes);
+}
+
+/// One keyframe: part id -> [dX, dY, dZ] offset from the assembled position.
+alias Pose = double[3][string];
+
+/// Prefix the ids of every frame, to match `prefixed` on the parts.
+Pose[] prefixedPoses(string element, Pose[] poses)
+{
+    Pose[] result;
+    foreach (frame; poses)
+    {
+        Pose copy;
+        foreach (id, offset; frame)
+            copy[element ~ "/" ~ id] = offset;
+        result ~= copy;
+    }
+    return result;
+}
+
+/// Frame-wise sum of several motions. Parts only one motion mentions keep
+/// their offset; a part in several gets the offsets added. Every motion must
+/// have the same number of frames (use `splitLoop`: always 5).
+Pose[] combinePoses(Pose[][] motions...)
+{
+    Pose[] result;
+    foreach (motion; motions)
+    {
+        if (result.length == 0)
+            result.length = motion.length;
+        assert(motion.length == result.length, "motions differ in frame count");
+        foreach (i, frame; motion)
+            foreach (id, offset; frame)
+            {
+                if (auto have = id in result[i])
+                    foreach (k; 0 .. 3) (*have)[k] += offset[k];
+                else
+                    result[i][id] = offset;
+            }
+    }
+    return result;
+}
+
+/// The standard take-apart loop: closed, hold, exploded, hold, closed.
+Pose[] splitLoop(Pose closed, Pose exploded)
+{
+    return [closed, closed, exploded, exploded, closed];
+}
+
+/// Every listed part moved by the same offset in the exploded frames: how a
+/// parent slides a whole child away. Combine it with the child's own motion.
+Pose[] slidePoses(NamedPart[] parts, double dx, double dy, double dz)
+{
+    Pose closed;
+    Pose exploded;
+    foreach (part; parts)
+    {
+        closed[part.id] = [0.0, 0.0, 0.0];
+        exploded[part.id] = [dx, dy, dz];
+    }
+    return splitLoop(closed, exploded);
+}
