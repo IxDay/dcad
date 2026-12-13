@@ -434,6 +434,7 @@ private:
     string[] linkArgs;
     string[] importPaths;
     string[] extraSources;
+    string projectDir;
     DynamicLibrary lib;
     string loadedDylibPath;
     bool ownsDylib;
@@ -458,22 +459,33 @@ public:
             ? buildPath(repoRoot, "samples/coffee-table")
             : projectRoot;
         importPaths = [scriptDir];
-        if (exists(scriptDir))
+        projectDir = scriptDir;
+        refreshSources();
+        buildLinkArgs();
+    }
+
+    /// Collect every module of the project again. Files the agent or the user
+    /// creates after the project was opened must be compiled and linked too, so
+    /// this runs before each build.
+    void refreshSources()
+    {
+        string[] found;
+        if (projectDir.length && exists(projectDir))
         {
             // Every module of the project, including subdirectories such as
             // `basement/assembly.d`: LDC links only the files it is handed.
             // Hidden folders (.dcad agent state) and out/ exports are skipped.
-            foreach (entry; dirEntries(scriptDir, "*.d", SpanMode.depth))
+            foreach (entry; dirEntries(projectDir, "*.d", SpanMode.depth))
             {
-                immutable rel = entry.name[scriptDir.length .. $];
+                immutable rel = entry.name[projectDir.length .. $];
                 if (rel.canFind(dirSeparator ~ ".") ||
                     rel.startsWith(dirSeparator ~ "out" ~ dirSeparator))
                     continue;
-                extraSources ~= entry.name;
+                found ~= entry.name;
             }
-            extraSources.sort();
+            found.sort();
         }
-        buildLinkArgs();
+        extraSources = found;
     }
 
     ~this()
@@ -509,6 +521,7 @@ public:
     /// the GUI thread draws a loading modal.
     PreparedPlugin prepare(string source, string pluginBase)
     {
+        refreshSources();
         if (pluginBase.length)
         {
             try
