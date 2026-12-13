@@ -4,6 +4,7 @@
  */
 module gui.export_glb;
 
+import gui.materials : materialColor;
 import std.file : mkdirRecurse, read, write;
 import std.json : JSONValue, JSONType, parseJSON;
 import std.bitmanip : nativeToLittleEndian, littleEndianToNative;
@@ -73,7 +74,13 @@ string exportGlb(ScriptHost host, Shape whole, string path,
     }
     auto color = options.wood ? woodColor : yellowColor;
     double[] rgb;
-    foreach (_; shapes) rgb ~= color[];
+    foreach (k; 0 .. shapes.length)
+    {
+        double[3] own;
+        immutable has = partIndex.length > k
+            && materialColor(host.animPartMaterial(partIndex[k]), own);
+        rgb ~= has ? own[] : color[];
+    }
     if (dcad_guarded_glb_write(shapes.ptr, names.ptr, rgb.ptr,
                                cast(int) shapes.length, path.toStringz) != 0)
         return fromStringz(dcad_last_error()).idup;

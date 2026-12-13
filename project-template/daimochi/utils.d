@@ -91,4 +91,6 @@ struct NamedPart
     string id;
     string name;
     Shape shape;
+    /// Optional look: a preset ("concrete", "bitumen", "wood", "steel", ...) or "#rrggbb".
+    string material;
 }

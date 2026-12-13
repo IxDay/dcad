@@ -128,6 +128,7 @@ private enum fragmentShaderSrc = q"FS
 #version 120
 varying vec3 vNormal;
 uniform float uHighlight;
+uniform vec4 uBase;
 void main()
 {
     vec3 n = normalize(vNormal);
@@ -135,6 +136,7 @@ void main()
     float diff = max(dot(n, light), 0.0);
     // Base16 Default Light yellow (#f7ca88), the VS Code theme's yellow.
     vec3 base = vec3(0.969, 0.792, 0.533);
+    if (uBase.a > 0.5) base = uBase.rgb;
     vec3 col = base * (0.68 + 0.32 * diff);
     if (uHighlight > 0.5)
     {
@@ -152,12 +154,14 @@ private enum woodFragmentShaderSrc = q"FS
 #version 120
 varying vec3 vNormal;
 uniform float uHighlight;
+uniform vec4 uBase;
 void main()
 {
     vec3 n = normalize(vNormal);
     vec3 light = vec3(-0.3948, 0.2818, 0.8745);
     float k = min(1.0, 0.60 + 0.53 * max(dot(n, light), 0.0));
-    vec3 col = vec3(0.9137, 0.7608, 0.5490) * k;
+    vec3 base = uBase.a > 0.5 ? uBase.rgb : vec3(0.9137, 0.7608, 0.5490);
+    vec3 col = base * k;
     if (uHighlight > 0.5)
         col = mix(col, vec3(0.29, 0.62, 0.80), 0.72) + 0.06 * k;
     gl_FragColor = vec4(col, 1.0);
@@ -206,6 +210,7 @@ private:
     int[2] viewLocs;
     int[2] offsetLocs;
     int[2] highlightLocs;
+    int[2] baseLocs;
     int[2] posLocs;
     int[2] normLocs;
     ShaderMode shaderMode = ShaderMode.vscodeYellow;
@@ -227,6 +232,7 @@ private:
     MeshGpu mesh;
     MeshGpu[] partMeshes;
     float[3][] partOffsets;
+    float[4][] partColors;   // rgb + 1 when the part has its own material
     int highlightPart = -1;
     bool diagnosticsDone;
     bool diagnosticsEnabled;
@@ -352,6 +358,7 @@ public:
             freeGpu(p);
         partMeshes = null;
         partOffsets = null;
+        partColors = null;
         highlightPart = -1;
         axisTipsValid = false;
         mesh = MeshGpu.init;
@@ -543,7 +550,7 @@ public:
             proj = ortho(halfH * aspect, halfH, 0.1f, far_);
         }
         else
-            proj = perspective(0.8f, aspect, 0.1f, far_);
+            proj = perspective(0.8f, aspect, max(distance * 0.02f, 0.5f), far_);
         const cp = cos(pitch);
         float[3] eye = [
             target[0] + distance * cp * cos(yaw),
@@ -581,7 +588,7 @@ public:
             proj = ortho(halfH * aspect, halfH, 0.1f, far_);
         }
         else
-            proj = perspective(0.8f, aspect, 0.1f, far_);
+            proj = perspective(0.8f, aspect, max(distance * 0.02f, 0.5f), far_);
         const cp = cos(pitch);
         float[3] eye = [
             target[0] + distance * cp * cos(yaw),
@@ -594,6 +601,9 @@ public:
 
     /// Index of the assembly part highlighted from the parts list (-1 = none).
     void setHighlightPart(int i) { highlightPart = i; }
+
+    /// Per-part material colours (rgb plus 1 = use it, 0 = shader default).
+    void setPartColors(float[4][] colors) { partColors = colors.dup; }
 
     /// Surface shading selected from the View > Shader menu.
     void setShaderMode(ShaderMode mode) nothrow { shaderMode = mode; }
@@ -635,7 +645,7 @@ public:
                 proj = ortho(halfH * aspect, halfH, 0.1f, far_);
             }
             else
-                proj = perspective(0.8f, aspect, 0.1f, far_);
+                proj = perspective(0.8f, aspect, max(distance * 0.02f, 0.5f), far_);
             const cp = cos(pitch);
             float[3] eye = [
                 target[0] + distance * cp * cos(yaw),
@@ -662,6 +672,7 @@ public:
             {
                 float[3] zero = [0f, 0f, 0f];
                 glUniform1f(highlightLocs[si], 0f);
+                glUniform4f(baseLocs[si], 0f, 0f, 0f, 0f);
                 drawMesh(mesh, zero, si);
             }
             else
@@ -669,6 +680,9 @@ public:
                 {
                     glUniform1f(highlightLocs[si],
                                 highlightPart == cast(int) i ? 1f : 0f);
+                    immutable c = i < partColors.length
+                        ? partColors[i] : [0f, 0f, 0f, 0f];
+                    glUniform4f(baseLocs[si], c[0], c[1], c[2], c[3]);
                     drawMesh(p, partOffsets[i], si);
                 }
             if (wireframe) glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
@@ -742,6 +756,7 @@ private:
         viewLocs[i] = glGetUniformLocation(programs[i], "uView");
         offsetLocs[i] = glGetUniformLocation(programs[i], "uOffset");
         highlightLocs[i] = glGetUniformLocation(programs[i], "uHighlight");
+        baseLocs[i] = glGetUniformLocation(programs[i], "uBase");
         posLocs[i] = glGetAttribLocation(programs[i], "aPosition");
         normLocs[i] = glGetAttribLocation(programs[i], "aNormal");
     }

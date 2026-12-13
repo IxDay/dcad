@@ -157,3 +157,17 @@ equal for a seamless loop.
 - Do not leave temporary or generated files in element directories.
 - Use the Dimensions button to check sizes and gaps between elements; a gap
   that should be zero (parts that touch) must not be drawn.
+
+## Materials
+
+`NamedPart` has an optional fourth field, `material`. Set it so each part gets
+its own look in the viewport and in the GLB export:
+
+```d
+NamedPart("pad-fl", "Front left block", concreteBlock(x, y), "concrete")
+```
+
+Presets: `concrete`, `bitumen` (damp-proof course), `wood`, `pine`, `steel`,
+`brick`, `glass`, `insulation`, `plaster`. Any other colour: `"#rrggbb"`.
+Leave it out to use the active shader colour. `prefixed` and `shifted` keep
+the material, so set it once at the leaf element and parents inherit it.

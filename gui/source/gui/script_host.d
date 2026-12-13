@@ -113,6 +113,7 @@ private string partId(T)(ref T part) {
 private void** g_animShapePtrs;
 private char** g_animNames;
 private char** g_animIds;
+private char** g_animMaterials;
 private size_t g_animShapeCount;
 private double* g_poseData;
 private size_t g_poseFrames;
@@ -130,6 +131,7 @@ private void captureAnimation(Parts, Poses)(Parts parts, Poses poses)
         g_animShapePtrs = cast(void**) malloc(np * size_t.sizeof);
         g_animNames = cast(char**) malloc(np * size_t.sizeof);
         g_animIds = cast(char**) malloc(np * size_t.sizeof);
+        g_animMaterials = cast(char**) malloc(np * size_t.sizeof);
     }
     if (nf > 0 && np > 0)
     {
@@ -164,6 +166,19 @@ private void captureAnimation(Parts, Poses)(Parts parts, Poses poses)
                 name[ident.length] = 0;
             }
             g_animIds[i] = name;
+        }
+        if (g_animMaterials !is null)
+        {
+            string material;
+            static if (is(typeof(p.material) == string))
+                material = p.material;
+            auto name = cast(char*) malloc(material.length + 1);
+            if (name !is null)
+            {
+                memcpy(name, material.ptr, material.length);
+                name[material.length] = 0;
+            }
+            g_animMaterials[i] = name;
         }
         if (g_poseData !is null)
             foreach (fi, pose; poses)
@@ -258,6 +273,12 @@ extern(C) export const(char)* dcad_anim_part_id(int i)
 }
 
 /// Linear interpolation between keyframes, written as dx/dy/dz per part.
+extern(C) export const(char)* dcad_anim_part_material(int i)
+{
+    if (i < 0 || i >= g_animShapeCount || g_animMaterials is null) return null;
+    return g_animMaterials[i];
+}
+
 extern(C) export void dcad_anim_pose(double t, double* offsets)
 {
     if (g_poseData is null || g_poseFrames == 0 || g_poseParts == 0) return;
@@ -297,6 +318,13 @@ extern(C) export void dcad_anim_free()
             if (g_animIds[i] !is null) free(g_animIds[i]);
         free(g_animIds);
     }
+    if (g_animMaterials !is null)
+    {
+        foreach (i; 0 .. g_animShapeCount)
+            if (g_animMaterials[i] !is null) free(g_animMaterials[i]);
+        free(g_animMaterials);
+    }
+    g_animMaterials = null;
     if (g_poseData !is null) free(g_poseData);
     g_animShapePtrs = null;
     g_animNames = null;
@@ -738,6 +766,17 @@ public:
         if (!lib.loaded) return null;
         alias Fn = extern(C) const(char)* function(int);
         auto fn = cast(Fn) lib.symbol("dcad_anim_part_id");
+        if (fn is null) return null;
+        auto p = fn(i);
+        return p is null ? null : fromStringz(p).idup;
+    }
+
+    /// Material name or "#rrggbb" for an animation part; empty when unset.
+    string animPartMaterial(int i)
+    {
+        if (!lib.loaded) return null;
+        alias Fn = extern(C) const(char)* function(int);
+        auto fn = cast(Fn) lib.symbol("dcad_anim_part_material");
         if (fn is null) return null;
         auto p = fn(i);
         return p is null ? null : fromStringz(p).idup;

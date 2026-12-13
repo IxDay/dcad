@@ -8,6 +8,7 @@
  */
 module gui.app;
 
+import gui.materials : materialColor;
 import std.stdio : stderr, writeln;
 import std.file : getcwd, rmdirRecurse, mkdirRecurse, exists, readText, write, dirEntries,
                   SpanMode, isDir, tempDir;
@@ -1152,6 +1153,16 @@ void main(string[] args)
                     if (p !is null) ptrs ~= p;
                 }
                 immutable tris = viewport.setParts(ptrs, deflection);
+                float[4][] colors;
+                foreach (i; 0 .. count)
+                {
+                    double[3] c;
+                    if (host.animPartShape(i) is null) continue;
+                    colors ~= materialColor(host.animPartMaterial(i), c)
+                        ? [cast(float) c[0], cast(float) c[1], cast(float) c[2], 1f]
+                        : [0f, 0f, 0f, 0f];
+                }
+                viewport.setPartColors(colors);
                 animTime = 0;
                 animPlaying = true;
                 status = "OK - " ~ count.to!string ~ " parts, " ~
