@@ -7,6 +7,7 @@
  */
 module gui.agentcore.runner;
 
+import gui.debuglog : dlog;
 import std.algorithm : canFind, min, sort;
 import std.format : format;
 import std.json : JSONType, JSONValue, parseJSON;
@@ -315,6 +316,9 @@ final class AgentSessionRunner
             }
 
             emit(event("session.step.ended", baseData()));
+            dlog("step %d ended: finish=%s text=%d reasoning=%d toolCalls=%d error=%s",
+                 step, finish, accumulated.length, accumulatedReasoning.length,
+                 pendingCalls.length, result.error);
 
             // A step that only "thought" (no visible text, no tool call) used
             // to end the run as a success, so the user saw nothing happen and
@@ -345,8 +349,17 @@ final class AgentSessionRunner
                 return;
             }
 
+            // Some gateways end a tool-calling turn with finish_reason "stop"
+            // (seen with Big Pickle), so the calls themselves decide. A
+            // truncated ("length") or failed turn must not run half-sent
+            // arguments.
+            immutable runCalls = pendingCalls.length &&
+                (finish == AgentFinishReason.toolCalls ||
+                 finish == AgentFinishReason.stop ||
+                 finish == AgentFinishReason.unknown);
+
             JSONValue encodedCalls = JSONValue.emptyArray;
-            if (finish == AgentFinishReason.toolCalls && pendingCalls.length)
+            if (runCalls)
                 encodedCalls = JSONValue(encodeToolCalls(pendingCalls));
             if (accumulated.length || accumulatedReasoning.length ||
                 encodedCalls.array.length)
@@ -356,7 +369,7 @@ final class AgentSessionRunner
                 saveCheckpoint();
             }
 
-            if (finish == AgentFinishReason.toolCalls && pendingCalls.length)
+            if (runCalls)
             {
                 executeCalls(pendingCalls, messages, emit, &isCancelled, approve,
                              changes);

@@ -35,7 +35,12 @@ Shape block(double x0, double y0, double z0,
     immutable dx = x1 - x0;
     immutable dy = y1 - y0;
     immutable dz = z1 - z0;
-    assert(dx > 0 && dy > 0 && dz > 0, "block corners are reversed");
+    if (!(dx > 0 && dy > 0 && dz > 0))
+    {
+        import std.format : format;
+        assert(false, format("block corners are reversed or flat: "
+            ~ "(%s, %s, %s) -> (%s, %s, %s)", x0, y0, z0, x1, y1, z1));
+    }
 
     void* boxed;
     checkOcct(dcad_guarded_box(dx, dy, dz, &boxed), "box");

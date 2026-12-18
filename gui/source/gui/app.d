@@ -552,6 +552,68 @@ void main(string[] args)
         exit(code);
     }
 
+    // Headless agent probe: `dcad-gui --agent-run "<prompt>" [project-dir]
+    // [active-file]` sends one prompt to the embedded agent exactly as the
+    // Agent tab does, prints every transcript message, then reloads the
+    // project the way the GUI does after a turn (compile + run the entry).
+    // Combine with --debug to get the log and crash report.
+    if (args.length > 2 && args[1] == "--agent-run")
+    {
+        import core.stdc.stdlib : exit;
+        import std.datetime : Clock;
+        import std.stdio : writefln;
+        immutable dir = args.length > 3 ? absolutePath(args[3]) : getcwd();
+        immutable active = args.length > 4 ? args[4] : "main.d";
+        Project p;
+        try p = Project.open(dir);
+        catch (Exception e)
+        {
+            stderr.writeln("cannot open project: ", e.msg);
+            exit(2);
+        }
+        auto probe = new AgentBridge();
+        probe.useEmbedded(new AgentNativeTransport());
+        probe.open(p.root, p.name);
+        dlog("agent-run: project %s prompt %s", p.root, args[2]);
+        if (!probe.send(args[2], active))
+        {
+            stderr.writeln("agent could not start: ", probe.status);
+            exit(3);
+        }
+        size_t shown;
+        immutable began = Clock.currTime;
+        while (probe.busy || shown == 0)
+        {
+            probe.drain();
+            while (shown < probe.messages.length)
+            {
+                auto m = probe.messages[shown++];
+                writefln("[%s] %s%s", m.role, m.tool.length ? m.tool ~ " " : "",
+                         m.text.length > 400 ? m.text[0 .. 400] ~ "..." : m.text);
+            }
+            if ((Clock.currTime - began) > dur!"minutes"(10)) break;
+            Thread.sleep(dur!"msecs"(100));
+        }
+        probe.drain();
+        while (shown < probe.messages.length)
+        {
+            auto m = probe.messages[shown++];
+            writefln("[%s] %s%s", m.role, m.tool.length ? m.tool ~ " " : "",
+                     m.text.length > 400 ? m.text[0 .. 400] ~ "..." : m.text);
+        }
+        writeln("agent finished; staged patch: ", probe.hasPatch,
+                "; status: ", probe.status);
+        dlog("agent-run finished; patch %s", probe.hasPatch);
+        probe.persist();
+        GlbOptions glb;
+        immutable out_ = buildPath(tempDir(), "dcad-agent-run.glb");
+        debugPhase("reload after agent turn");
+        immutable code = exportHeadless(root, out_, p.root, glb);
+        debugPhaseEnd();
+        writeln("reload (compile + run + export) exit code: ", code);
+        exit(code);
+    }
+
     // Project handler: `dcad-gui <project-dir|.dcad.toml|source.d>` opens a
     // project, while `--new-project <project-dir>` scaffolds the daimochi
     // sample directly into that directory. With no argument, a project in the
@@ -1786,6 +1848,8 @@ void main(string[] args)
     dcad_set_export_callback(&dcad_export_menu_callback);
 
     bool agentWasBusy;
+    int autoFixAttempts;   // automatic repair rounds since the user's prompt
+    enum maxAutoFixAttempts = 2;
 
     // --- Main loop --------------------------------------------------------
     while (glfwWindowShouldClose(window) == 0)
@@ -1827,15 +1891,74 @@ void main(string[] args)
         immutable agentBusyNow = agent.busy;
         if (agentWasBusy && !agentBusyNow && agent.hasPatch)
         {
-            immutable path = buildPath(projectRoot, currentFile);
-            if (exists(path))
+            dlog("agent turn finished with staged changes; reloading %s", currentFile);
+            // Relaunch the motion file of the directory the prompt was about
+            // (the active file's folder): it shows the element taking itself
+            // apart. Folders without one just reload the open file.
+            immutable motionKey = dirName(currentFile) == "."
+                ? "motion.d" : buildPath(dirName(currentFile), "motion.d");
+            immutable motionPath = buildPath(projectRoot, motionKey);
+            if (motionKey != currentFile && exists(motionPath))
             {
-                auto refreshed = readText(path);
-                dcad_textedit_set_text(editor, refreshed.toStringz);
-                lsp.changeDocument(currentFile, refreshed);
+                dlog("agent turn done: relaunching %s", motionKey);
+                openProjectFile(motionKey, motionPath);
+                runAfterOpen = false;   // runWithLoading below does the run
+            }
+            else
+            {
+                immutable path = buildPath(projectRoot, currentFile);
+                if (exists(path))
+                {
+                    auto refreshed = readText(path);
+                    dcad_textedit_set_text(editor, refreshed.toStringz);
+                    lsp.changeDocument(currentFile, refreshed);
+                }
             }
             runWithLoading();
+
+            // The turn left the project failing: hand the compiler/runtime
+            // error back to the agent so it repairs its own change, a few
+            // rounds at most. When it finally compiles (or the rounds run
+            // out) the motion file stays open, relaunched, as the last step.
+            if (lastError.length && autoFixAttempts < maxAutoFixAttempts)
+            {
+                ++autoFixAttempts;
+                enum limit = 3000;
+                immutable shown = lastError.length > limit
+                    ? lastError[0 .. limit] ~ "\n[truncated]" : lastError;
+                immutable fixPrompt =
+                    "After your last change, running " ~ currentFile
+                    ~ " failed (automatic check "
+                    ~ autoFixAttempts.to!string ~ "/"
+                    ~ maxAutoFixAttempts.to!string ~ "). Fix the cause in "
+                    ~ "the files you changed; read the failing source before "
+                    ~ "editing, and make sure every value the error mentions "
+                    ~ "is positive/valid.\n\nError:\n" ~ shown;
+                dlog("auto-fix round %d: %s", autoFixAttempts,
+                     lastError.length > 200 ? lastError[0 .. 200] : lastError);
+                if (agent.send(fixPrompt, currentFile))
+                    status = "Agent repairing: " ~ autoFixAttempts.to!string
+                           ~ "/" ~ maxAutoFixAttempts.to!string;
+            }
+            else if (lastError.length)
+            {
+                // Automatic rounds are used up: stop looping and ask the user
+                // for the missing information instead of guessing again.
+                dlog("auto-fix gave up after %d rounds", autoFixAttempts);
+                agent.note("I could not make " ~ currentFile ~ " run after "
+                    ~ autoFixAttempts.to!string ~ " automatic attempts. Last "
+                    ~ "error:\n" ~ (lastError.length > 600
+                        ? lastError[0 .. 600] ~ "..." : lastError)
+                    ~ "\n\nHelp me with details: which part or dimension "
+                    ~ "looks wrong, what the joint should look like, or "
+                    ~ "paste more of the error. Then send your next prompt.");
+                autoFixAttempts = 0;
+            }
+            else
+                autoFixAttempts = 0;
         }
+        if (agentWasBusy && !agentBusyNow)
+            dlog("agent idle (patch staged: %s)", agent.hasPatch);
         agentWasBusy = agentBusyNow;
         lsp.drain(lspSnapshot);
         immutable markerText = lspMarkerText(lspSnapshot.diagnostics,
@@ -2494,6 +2617,7 @@ void main(string[] args)
                                  agent.send(text, currentFile))
                         {
                             agentPrompt[] = '\0';
+                            autoFixAttempts = 0;
                             agentPromptHistory.setEntries(agent.promptHistory());
                             status = "Prompt sent to " ~
                                      agentModelName(agentModelID);
