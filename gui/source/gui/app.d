@@ -34,6 +34,7 @@ import gui.agent_commands : parseAgentCommand, agentCommandArgs,
                             agentCommandHelp, agentModelPickerMove;
 import gui.agentcore.native_transport : AgentNativeTransport;
 import gui.platform : processId, nativeHandles, resourceRoot;
+import gui.debuglog : initDebug, dlog, debugState, debugPhase, debugPhaseEnd;
 import gui.project : Project, ProjectChoice, askProjectChoice,
                      chooseExistingProject, chooseProjectParent,
                      fallbackProjectRoot, newProjectRoot, askInitGit, initGitRepo;
@@ -513,8 +514,10 @@ void main(string[] args)
 {
     // All runtime files live beside the released binary. In a source checkout
     // the repository root is found instead, so `dub run :gui` keeps working.
+    args = initDebug(args);
     immutable root = resourceRoot();
     dcad_gui_set_resource_root(root.toStringz);
+    dlog("resource root: %s", root);
 
     // Headless acceptance hook: proves the packaged launcher actually started
     // the embedded GUI before any GLFW/window work is attempted.
@@ -642,6 +645,9 @@ void main(string[] args)
     }
     string projectRoot = project.root;
     string currentFile = project.entry;
+    debugState("project", project.root);
+    debugState("file", currentFile);
+    dlog("project: %s entry: %s", project.root, currentFile);
 
     // Remember every project the app actually opened or created, so the next
     // launch can reopen it before showing the chooser.
@@ -1077,6 +1083,8 @@ void main(string[] args)
     /// view, buildable .d files are run so the element shows at once.
     void openProjectFile(string key, string absPath)
     {
+        dlog("open file: %s", key);
+        debugState("file", key);
         auto openedText = readText(absPath);
         lsp.closeDocument(currentFile);
         dcad_textedit_set_text(editor, openedText.toStringz);
@@ -1503,6 +1511,8 @@ void main(string[] args)
     void applyRunResult(RunResult result)
     {
         showSvg = false;
+        dlog("run result for %s: %s", currentFile,
+             result.ok() ? "ok" : "error: " ~ result.error);
         if (result.ok())
         {
             currentShape = result.shape;
@@ -1587,6 +1597,8 @@ void main(string[] args)
             return;
         }
         auto src = fromStringz(dcad_textedit_get_text(editor)).idup;
+        debugPhase("run script " ~ currentFile);
+        scope(exit) debugPhaseEnd();
         applyRunResult(compileScript(src));
     }
 
@@ -1660,7 +1672,11 @@ void main(string[] args)
         else
         {
             try
+            {
+                debugPhase("loading plugin for " ~ currentFile);
+                scope(exit) debugPhaseEnd();
                 applyRunResult(host.runPrepared(loaderState.prepared, src));
+            }
             catch (Exception e)
                 applyRunResult(RunResult(null, "script host failed: " ~ e.msg));
         }

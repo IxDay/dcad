@@ -54,6 +54,7 @@ public import gui.agentcore.schema : AgentFinishReason, AgentModelRef,
                                 normalizeFinishReason, parseAgentSessionInfo,
                                 parseAgentPromptInput;
 
+import gui.debuglog : dlog, debugState;
 import gui.agentcore.paths : agentAppCacheDir, agentHistoryPath;
 import gui.agentcore.credentials : AgentCredentials;
 public import gui.agentcore.console_auth : AgentConsoleAuth, AgentConsoleTokens,
@@ -175,6 +176,7 @@ private final class AgentChannel
 
     void pushEvent(ulong generation, AgentEvent event)
     {
+        dlog("agent event: %s", event.type);
         synchronized (mutex)
             coreEvents ~= AgentCoreEvent(generation, event);
     }
@@ -1251,6 +1253,8 @@ final class AgentBridge
     /// Submit a prompt. The active file is attached with `opencode run --file`.
     bool send(string prompt, string activeFile)
     {
+        dlog("agent prompt (%d chars), active file: %s", prompt.length, activeFile);
+        debugState("agent", "prompt sent, active file " ~ activeFile);
         prompt = prompt.strip();
         if (busy || !prompt.length || !projectRoot.length) return false;
 

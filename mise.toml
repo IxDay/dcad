@@ -41,7 +41,8 @@ run = "dub build :gui"
 [tasks.app]
 alias = ["run", "gui"]
 description = "Dev mode: incremental debug build, launch the GUI from the checkout"
-run = "dub run :gui"
+usage = 'flag "--debug" help="Write a debug log and a crash report (path printed at start)"'
+run = 'dub run :gui -- ${usage_debug:+--debug}'
 
 [tasks.test]
 description = "Run the headless agent/script smoke test"
