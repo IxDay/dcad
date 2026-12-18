@@ -9,13 +9,16 @@
 module gui.app;
 
 import gui.materials : materialColor;
+import gui.project_files : moduleOf, rewriteModuleRefs, uniqueFilePath;
+import gui.svg_preview : SvgText, parseSvgTexts;
 import std.stdio : stderr, writeln;
 import std.file : getcwd, rmdirRecurse, mkdirRecurse, exists, readText, write, dirEntries,
-                  SpanMode, isDir, tempDir;
-import std.path : absolutePath, buildPath, baseName, dirName, extension;
+                  SpanMode, isDir, tempDir, remove, rename;
+import std.path : absolutePath, buildPath, baseName, dirName, extension, relativePath;
 import std.string : toStringz, fromStringz, format, splitLines, startsWith,
                     endsWith, indexOf, lastIndexOf, strip, stripRight;
 import std.algorithm.sorting : sort;
+import std.algorithm.searching : canFind, any;
 import std.array : array, join, split;
 import std.conv : to;
 import std.math : cos, sqrt;
@@ -33,7 +36,7 @@ import gui.agentcore.native_transport : AgentNativeTransport;
 import gui.platform : processId, nativeHandles, resourceRoot;
 import gui.project : Project, ProjectChoice, askProjectChoice,
                      chooseExistingProject, chooseProjectParent,
-                     fallbackProjectRoot, newProjectRoot;
+                     fallbackProjectRoot, newProjectRoot, askInitGit, initGitRepo;
 import gui.recent_projects : recentProjects, rememberProject;
 
 import bindbc.glfw;
@@ -618,8 +621,14 @@ void main(string[] args)
                 auto chosen = chooseProjectParent();
                 immutable target = chosen is null
                     ? fallbackProjectRoot() : newProjectRoot(chosen);
+                immutable wantGit = chosen !is null && askInitGit();
                 try
+                {
                     project = Project.create(target, root);
+                    if (wantGit)
+                        if (auto err = initGitRepo(project.root))
+                            stderr.writeln(err);
+                }
                 catch (Exception e)
                     stderr.writeln("new project failed: ", e.msg);
                 break;
@@ -864,6 +873,29 @@ void main(string[] args)
     int currentTab;
     ulong agentRevision = agent.revision;
     bool suppressRun;
+    // Explorer actions. Dialogs and moves run after the tree is drawn, never
+    // while it is being walked.
+    bool runAfterOpen;
+    // SVG preview: replaces the 3D viewport while an .svg file is selected.
+    bool showSvg;
+    void* svgTex;
+    float svgDocW = 1;
+    float svgDocH = 1;
+    SvgText[] svgTexts;
+    float svgZoom = 1;
+    float svgPanX = 0;
+    float svgPanY = 0;
+    float svgLastMx = 0;
+    float svgLastMy = 0;
+    int dialogKind;               // 0 none, 1 rename, 2 delete
+    bool dialogPendingOpen;
+    bool dialogFocus;
+    string dialogAbs;
+    string dialogKey;
+    char[256] dialogBuf;
+    string pendingMoveFrom;
+    string pendingMoveToDir;
+    bool pendingMoveSet;
 
     void undoAgentChange()
     {
@@ -1023,11 +1055,173 @@ void main(string[] args)
     bool[string] folderOpen;
     folderOpen[""] = true;
 
-    /// Right-click menu for the Explorer row just drawn: copy its path.
+    /// Show an .svg file in the viewport pane (its text stays in the editor).
+    void showSvgPreview(string absPath)
+    {
+        if (svgTex !is null) dcad_gui_svg_free(svgTex);
+        svgTex = dcad_gui_svg_load(absPath.toStringz, 3200, &svgDocW, &svgDocH);
+        showSvg = svgTex !is null;
+        svgTexts = null;
+        svgZoom = 1;
+        svgPanX = svgPanY = 0;
+        if (!showSvg)
+        {
+            status = "Cannot render " ~ baseName(absPath);
+            return;
+        }
+        try svgTexts = parseSvgTexts(readText(absPath));
+        catch (Exception) {}
+    }
+
+    /// Open a project file in the editor; .svg files also replace the 3D
+    /// view, buildable .d files are run so the element shows at once.
+    void openProjectFile(string key, string absPath)
+    {
+        auto openedText = readText(absPath);
+        lsp.closeDocument(currentFile);
+        dcad_textedit_set_text(editor, openedText.toStringz);
+        currentFile = key;
+        lsp.openDocument(key, openedText);
+        status = "Opened " ~ key;
+        updateTitle();
+        if (key.endsWith(".svg"))
+            showSvgPreview(absPath);
+        else
+            showSvg = false;
+        runAfterOpen = key.endsWith(".d") &&
+            ["build()", "dcadMain()", "dcadParts()"]
+                .any!(m => openedText.canFind(m));
+    }
+
+    /// Open the current file's text in the editor after a file operation.
+    void loadEditorFile(string key)
+    {
+        auto path = buildPath(projectRoot, key);
+        if (!exists(path)) return;
+        auto text = readText(path);
+        dcad_textedit_set_text(editor, text.toStringz);
+        currentFile = key;
+        lsp.openDocument(key, text);
+        updateTitle();
+    }
+
+    /// Rename or move a file or folder (both project-relative keys). Module
+    /// declarations and imports follow, so the project keeps compiling.
+    /// Returns an error message, or null on success.
+    string moveEntry(string oldKey, string newKey)
+    {
+        if (oldKey == newKey) return null;
+        immutable from = buildPath(projectRoot, oldKey);
+        immutable to = buildPath(projectRoot, newKey);
+        if (!exists(from)) return oldKey ~ " no longer exists";
+        if (exists(to)) return newKey ~ " already exists";
+        if (newKey.startsWith(oldKey ~ "/"))
+            return "cannot move a folder into itself";
+        try
+        {
+            // Keep unsaved edits of the open file: the move reads from disk.
+            if (currentFile.length && exists(buildPath(projectRoot, currentFile)))
+                write(buildPath(projectRoot, currentFile),
+                      fromStringz(dcad_textedit_get_text(editor)).idup);
+
+            string[2][] renames;
+            if (isDir(from))
+            {
+                foreach (e; dirEntries(from, "*.d", SpanMode.depth))
+                {
+                    immutable rel = e.name[projectRoot.length + 1 .. $];
+                    renames ~= [moduleOf(rel),
+                                moduleOf(newKey ~ rel[oldKey.length .. $])];
+                }
+            }
+            else if (oldKey.endsWith(".d") && newKey.endsWith(".d"))
+                renames ~= [moduleOf(oldKey), moduleOf(newKey)];
+
+            mkdirRecurse(dirName(to));
+            rename(from, to);
+
+            if (renames.length)
+                foreach (e; dirEntries(projectRoot, "*.d", SpanMode.depth))
+                {
+                    immutable rel = e.name[projectRoot.length .. $];
+                    if (rel.canFind("/.") || rel.startsWith("/out/")) continue;
+                    auto before = readText(e.name);
+                    auto after = rewriteModuleRefs(before, renames);
+                    if (after != before) write(e.name, after);
+                }
+
+            bool[string] moved;
+            foreach (k, v; folderOpen)
+                if (k == oldKey || k.startsWith(oldKey ~ "/"))
+                    moved[newKey ~ k[oldKey.length .. $]] = v;
+            foreach (k; folderOpen.keys)
+                if (k == oldKey || k.startsWith(oldKey ~ "/"))
+                    folderOpen.remove(k);
+            foreach (k, v; moved) folderOpen[k] = v;
+
+            lsp.closeDocument(currentFile);
+            string next = currentFile;
+            if (currentFile == oldKey || currentFile.startsWith(oldKey ~ "/"))
+                next = newKey ~ currentFile[oldKey.length .. $];
+            loadEditorFile(next);
+        }
+        catch (Exception e)
+            return e.msg;
+        return null;
+    }
+
+    string deleteEntry(string key)
+    {
+        immutable path = buildPath(projectRoot, key);
+        try
+        {
+            if (!exists(path)) return key ~ " no longer exists";
+            if (isDir(path)) rmdirRecurse(path); else remove(path);
+            foreach (k; folderOpen.keys)
+                if (k == key || k.startsWith(key ~ "/"))
+                    folderOpen.remove(k);
+            if (currentFile == key || currentFile.startsWith(key ~ "/"))
+            {
+                lsp.closeDocument(currentFile);
+                if (exists(buildPath(projectRoot, project.entry)))
+                    loadEditorFile(project.entry);
+                else
+                {
+                    currentFile = "";
+                    dcad_textedit_set_text(editor, "");
+                    updateTitle();
+                }
+            }
+        }
+        catch (Exception e)
+            return e.msg;
+        return null;
+    }
+
+    /// Right-click menu for the Explorer row just drawn.
     void pathContextMenu(string absPath, string key)
     {
         if (dcad_gui_begin_item_context(("##ctx-" ~ key).toStringz) == 0)
             return;
+        if (dcad_gui_selectable("Rename...", 0) != 0)
+        {
+            dialogKind = 1;
+            dialogAbs = absPath;
+            dialogKey = key;
+            dialogBuf[] = '\0';
+            auto name = baseName(key);
+            dialogBuf[0 .. name.length < 255 ? name.length : 255] =
+                name[0 .. name.length < 255 ? name.length : 255];
+            dialogPendingOpen = true;
+            dialogFocus = true;
+        }
+        if (dcad_gui_selectable("Delete...", 0) != 0)
+        {
+            dialogKind = 2;
+            dialogAbs = absPath;
+            dialogKey = key;
+            dialogPendingOpen = true;
+        }
         if (dcad_gui_selectable("Copy path", 0) != 0)
         {
             dcad_gui_set_clipboard(absPath.toStringz);
@@ -1037,6 +1231,103 @@ void main(string[] args)
         {
             dcad_gui_set_clipboard((key.length ? key : ".").toStringz);
             status = "Copied " ~ (key.length ? key : ".");
+        }
+        dcad_gui_end_popup();
+    }
+
+    /// Right-click menu and drag and drop of the Explorer row just drawn.
+    /// `dropDir` is the folder (project-relative, "" for the root) that
+    /// dropped entries land in.
+    void rowInteractions(string absPath, string key, string dropDir)
+    {
+        dcad_gui_drag_source(key.toStringz);
+        if (auto dropped = dcad_gui_drop_target())
+        {
+            pendingMoveFrom = fromStringz(dropped).idup;
+            pendingMoveToDir = dropDir;
+            pendingMoveSet = true;
+        }
+        pathContextMenu(absPath, key);
+    }
+
+    /// Pending drop and the rename/delete dialogs. Called once per frame at a
+    /// fixed place in the Explorer so the popup ids stay stable.
+    void explorerDialogs()
+    {
+        if (pendingMoveSet)
+        {
+            pendingMoveSet = false;
+            immutable newKey = (pendingMoveToDir.length
+                ? pendingMoveToDir ~ "/" : "") ~ baseName(pendingMoveFrom);
+            if (newKey != pendingMoveFrom)
+            {
+                auto err = moveEntry(pendingMoveFrom, newKey);
+                status = err is null
+                    ? "Moved " ~ pendingMoveFrom ~ " to " ~ newKey
+                    : "Cannot move: " ~ err;
+            }
+        }
+        if (dialogKind == 0) return;
+        immutable popup = (dialogKind == 1 ? "Rename" : "Delete") ~ "##explorer";
+        if (dialogPendingOpen)
+        {
+            dcad_gui_open_popup(popup.toStringz);
+            dialogPendingOpen = false;
+        }
+        if (dcad_gui_begin_modal(popup.toStringz) == 0)
+        {
+            dialogKind = 0;
+            return;
+        }
+        bool close;
+        if (dialogKind == 1)
+        {
+            dcad_gui_text(("Rename " ~ dialogKey).toStringz);
+            if (dialogFocus)
+            {
+                dcad_gui_set_keyboard_focus_here();
+                dialogFocus = false;
+            }
+            bool accept = dcad_gui_input_text_enter(
+                "##rename-name", dialogBuf.ptr, cast(int) dialogBuf.length,
+                px(280)) != 0;
+            if (dcad_gui_button("Rename")) accept = true;
+            dcad_gui_same_line();
+            if (dcad_gui_button("Cancel")) close = true;
+            if (accept)
+            {
+                immutable name = fromStringz(dialogBuf.ptr).idup.strip;
+                if (!name.length || name.canFind('/') || name.canFind('\\'))
+                    status = "Invalid name";
+                else
+                {
+                    immutable parent = dirName(dialogKey);
+                    immutable newKey = (parent == "." ? "" : parent ~ "/") ~ name;
+                    auto err = moveEntry(dialogKey, newKey);
+                    status = err is null ? "Renamed to " ~ newKey
+                                         : "Cannot rename: " ~ err;
+                    if (err is null) close = true;
+                }
+            }
+        }
+        else
+        {
+            dcad_gui_text(("Delete " ~ dialogKey ~ "?").toStringz);
+            dcad_gui_text("This cannot be undone.");
+            if (dcad_gui_button("Delete"))
+            {
+                auto err = deleteEntry(dialogKey);
+                status = err is null ? "Deleted " ~ dialogKey
+                                     : "Cannot delete: " ~ err;
+                close = true;
+            }
+            dcad_gui_same_line();
+            if (dcad_gui_button("Cancel")) close = true;
+        }
+        if (close)
+        {
+            dcad_gui_close_current_popup();
+            dialogKind = 0;
         }
         dcad_gui_end_popup();
     }
@@ -1064,7 +1355,7 @@ void main(string[] args)
                         key.toStringz, e.name.toStringz, &open,
                         iconTexture(open != 0 ? iconFolderOpen : iconFolder),
                         px(16), px(16)) != 0;
-                pathContextMenu(e.path, key);
+                rowInteractions(e.path, key, key);
                 if (nodeOpen)
                 {
                     folderOpen[key] = true;
@@ -1085,21 +1376,12 @@ void main(string[] args)
                         iconTexture(fi.texture), px(16), px(16)) != 0)
                 {
                     try
-                    {
-                        auto openedText = readText(e.path);
-                        lsp.closeDocument(currentFile);
-                        dcad_textedit_set_text(editor, openedText.toStringz);
-                        currentFile = key;
-                        lsp.openDocument(key, openedText);
-                        status = "Opened " ~ key;
-                        updateTitle();
-                    }
+                        openProjectFile(key, e.path);
                     catch (Exception)
-                    {
                         status = "Cannot open " ~ key;
-                    }
                 }
-                pathContextMenu(e.path, key);
+                immutable parentDir = dirName(key);
+                rowInteractions(e.path, key, parentDir == "." ? "" : parentDir);
             }
         }
     }
@@ -1111,6 +1393,83 @@ void main(string[] args)
             ("##" ~ icon).toStringz, iconTexture(icon), iconSize) != 0;
         dcad_gui_set_item_tooltip(tip.toStringz);
         return pressed;
+    }
+
+    /// The SVG preview: fit, wheel zoom around the cursor, drag to pan.
+    void svgPane()
+    {
+        float x, y, w, h;
+        dcad_gui_get_window_pos(&x, &y);
+        dcad_gui_get_window_size(&w, &h);
+        dcad_gui_text((baseName(currentFile) ~ "   SVG preview").toStringz);
+        dcad_gui_same_line();
+        if (iconButton(iconFit, "Fit to window"))
+        {
+            svgZoom = 1;
+            svgPanX = svgPanY = 0;
+        }
+        dcad_gui_separator();
+
+        float cursorX, cursorY;
+        dcad_gui_get_cursor_screen_pos(&cursorX, &cursorY);
+        immutable cw = w - px(16) > px(16) ? w - px(16) : px(16);
+        immutable ch = (y + h - px(8)) - cursorY > px(80)
+            ? (y + h - px(8)) - cursorY : px(80);
+        dcad_gui_invisible_button("##svgcanvas", cw, ch);
+        immutable hovered = dcad_gui_is_item_hovered() != 0;
+        immutable dragging = dcad_gui_is_item_active() != 0;
+
+        immutable fit = (cw / svgDocW < ch / svgDocH ? cw / svgDocW : ch / svgDocH) * 0.96f;
+        float mx, my;
+        dcad_gui_get_mouse_pos(&mx, &my);
+        if (dragging)
+        {
+            svgPanX += mx - svgLastMx;
+            svgPanY += my - svgLastMy;
+        }
+        svgLastMx = mx;
+        svgLastMy = my;
+        immutable wheel = hovered ? dcad_gui_get_mouse_wheel_y() : 0f;
+        if (wheel != 0)
+        {
+            // Keep the document point under the cursor fixed while zooming.
+            immutable oldScale = fit * svgZoom;
+            immutable cxMid = cursorX + cw / 2 + svgPanX;
+            immutable cyMid = cursorY + ch / 2 + svgPanY;
+            immutable docX = (mx - cxMid) / oldScale;
+            immutable docY = (my - cyMid) / oldScale;
+            float zoom = svgZoom * (wheel > 0 ? 1.15f : 1 / 1.15f);
+            if (zoom < 0.2f) zoom = 0.2f;
+            if (zoom > 40f) zoom = 40f;
+            svgZoom = zoom;
+            svgPanX = mx - (cursorX + cw / 2) - docX * fit * svgZoom;
+            svgPanY = my - (cursorY + ch / 2) - docY * fit * svgZoom;
+        }
+
+        immutable scale = fit * svgZoom;
+        immutable originX = cursorX + cw / 2 + svgPanX - svgDocW * scale / 2;
+        immutable originY = cursorY + ch / 2 + svgPanY - svgDocH * scale / 2;
+        dcad_gui_push_clip(cursorX, cursorY, cursorX + cw, cursorY + ch);
+        dcad_gui_overlay_image(svgTex, originX, originY,
+                               originX + svgDocW * scale, originY + svgDocH * scale);
+        foreach (t; svgTexts)
+        {
+            immutable size = cast(float)(t.size * scale);
+            if (size < 3) continue;     // too small to read: skip the work
+            auto label = t.text.toStringz;
+            float tx = originX + cast(float) t.x * scale;
+            immutable width = dcad_gui_text_width_sized(label, size);
+            if (t.anchor == 1) tx -= width / 2;
+            else if (t.anchor == 2) tx -= width;
+            immutable ty = originY + cast(float) t.y * scale - size * 0.82f;
+            if (t.halo)
+                foreach (d; [[-1f, 0f], [1f, 0f], [0f, -1f], [0f, 1f]])
+                    dcad_gui_overlay_text_sized(tx + d[0] * size * 0.12f,
+                        ty + d[1] * size * 0.12f, label, size, 1, 1, 1, 1);
+            dcad_gui_overlay_text_sized(tx, ty, label, size,
+                                        t.color[0], t.color[1], t.color[2], 1);
+        }
+        dcad_gui_pop_clip();
     }
 
     bool toggleIconButton(string icon, string tip, bool active)
@@ -1143,6 +1502,7 @@ void main(string[] args)
 
     void applyRunResult(RunResult result)
     {
+        showSvg = false;
         if (result.ok())
         {
             currentShape = result.shape;
@@ -1221,6 +1581,11 @@ void main(string[] args)
 
     void doRunScript()
     {
+        if (currentFile.endsWith(".svg"))
+        {
+            status = "An SVG is selected: open a .d file to run it";
+            return;
+        }
         auto src = fromStringz(dcad_textedit_get_text(editor)).idup;
         applyRunResult(compileScript(src));
     }
@@ -1325,6 +1690,7 @@ void main(string[] args)
     void createNewProject()
     {
         auto chosen = chooseProjectParent();
+        immutable wantGit = chosen !is null && askInitGit();
         immutable usedFallback = chosen is null;
         immutable target = usedFallback
             ? fallbackProjectRoot() : newProjectRoot(chosen);
@@ -1332,6 +1698,7 @@ void main(string[] args)
         try
         {
             auto created = Project.create(target, root);
+            immutable gitErr = wantGit ? initGitRepo(created.root) : null;
             destroy(host);
             host = new ScriptHost(workDir, root, created.root);
             project = created;
@@ -1349,7 +1716,9 @@ void main(string[] args)
             updateTitle();
             runWithLoading();
             status = "Created " ~ created.root
-                   ~ (usedFallback ? " (folder picker unavailable)" : "");
+                   ~ (usedFallback ? " (folder picker unavailable)" : "")
+                   ~ (wantGit && gitErr is null ? " (git repo on main)" : "")
+                   ~ (gitErr !is null ? " (" ~ gitErr ~ ")" : "");
         }
         catch (Exception e)
             status = "New project failed: " ~ e.msg;
@@ -1371,8 +1740,9 @@ void main(string[] args)
         try mkdirRecurse(outDir);
         catch (Exception) {}
         immutable svg = format == 1;
+        // SVG reports always go to out/<project>.svg, numbered when taken.
         auto chosen = svg
-            ? chooseSaveFile(outDir, project.name, ".svg", "Export SVG report")
+            ? uniqueFilePath(outDir, project.name, ".svg")
             : chooseSaveGlb(outDir, project.name);
         if (chosen is null) return;
         string err;
@@ -1388,6 +1758,11 @@ void main(string[] args)
         }
         status = err.length ? "Export failed: " ~ err : "Exported " ~ chosen;
         if (err.length) { lastError = err; showError = true; }
+        else if (svg)
+        {
+            try openProjectFile(relativePath(chosen, projectRoot), chosen);
+            catch (Exception) {}
+        }
         lastFrameTime = glfwGetTime();
     }
     g_exportAction = &exportAction;
@@ -1497,7 +1872,14 @@ void main(string[] args)
                     drawFileTree(projectRoot, "");
                     dcad_gui_tree_pop();
                 }
+                if (auto dropped = dcad_gui_drop_target())
+                {
+                    pendingMoveFrom = fromStringz(dropped).idup;
+                    pendingMoveToDir = "";
+                    pendingMoveSet = true;
+                }
                 folderOpen[""] = rootOpen != 0;
+                explorerDialogs();
                 dcad_gui_tree_gap();
             }
             dcad_gui_end_child();
@@ -2120,13 +2502,22 @@ void main(string[] args)
         dcad_gui_end();
 
         // Run after the editor frame so text is up to date.
-        if (doRun && !suppressRun)
+        if ((doRun && !suppressRun) || runAfterOpen)
+        {
+            runAfterOpen = false;
             doRunScript();
+        }
 
         // ---------------- Viewport pane ----------------
         dcad_gui_set_next_window_pos(sidebarWidth + editorW, 0, condAlways);
         dcad_gui_set_next_window_size(viewportW, vh, condAlways);
-        if (dcad_gui_begin("3D Viewport", viewportPaneFlags))
+        immutable svgMode = showSvg && svgTex !is null;
+        if (svgMode)
+        {
+            if (dcad_gui_begin("3D Viewport", viewportPaneFlags))
+                svgPane();
+        }
+        else if (dcad_gui_begin("3D Viewport", viewportPaneFlags))
         {
             float x, y, w, h;
             dcad_gui_get_window_pos(&x, &y);

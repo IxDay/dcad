@@ -39,6 +39,10 @@
 #endif
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
+#define NANOSVG_IMPLEMENTATION
+#define NANOSVGRAST_IMPLEMENTATION
+#include "nanosvg.h"
+#include "nanosvgrast.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -1055,6 +1059,26 @@ extern "C" void dcad_gui_tree_pop(void) { ImGui::TreePop(); }
 // VS Code-style rows: the accordion arrow is drawn by TreeNodeEx, then the
 // file icon and name are placed at the label position. The whole row remains
 // clickable, so folders behave like real accordions.
+// The row widgets draw an icon and a label after the clickable item. Those
+// extra items would become "the last item", so context menus and drag and drop
+// would only react over the text. Remember the row item and restore it.
+struct LastItem
+{
+    ImGuiID id;
+    ImGuiItemFlags flags;
+    ImGuiItemStatusFlags status;
+    ImRect rect;
+};
+static LastItem rememberLastItem()
+{
+    const ImGuiLastItemData& d = ImGui::GetCurrentContext()->LastItemData;
+    return {d.ID, d.ItemFlags, d.StatusFlags, d.Rect};
+}
+static void restoreLastItem(const LastItem& r)
+{
+    ImGui::SetLastItemData(r.id, r.flags, r.status, r.rect);
+}
+
 extern "C" int dcad_gui_tree_node_icon(const char* id, const char* label,
                                        int* open, void* texID, float w, float h)
 {
@@ -1063,10 +1087,13 @@ extern "C" int dcad_gui_tree_node_icon(const char* id, const char* label,
         ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth,
         "%s", "");
     *open = isOpen ? 1 : 0;
+    const LastItem row = rememberLastItem();
     ImGui::SameLine(0, 2.0f * g_uiScale);
     ImGui::Image(texID, ImVec2(w, h));
     ImGui::SameLine(0, 4.0f * g_uiScale);
     ImGui::TextUnformatted(label);
+    // Later calls (context menu, drag and drop) address the whole row.
+    restoreLastItem(row);
     return isOpen ? 1 : 0;
 }
 
@@ -1076,6 +1103,7 @@ extern "C" int dcad_gui_selectable_icon(const char* id, const char* label,
 {
     bool clicked = ImGui::Selectable(id, selected != 0,
                                      ImGuiSelectableFlags_SpanAvailWidth);
+    const LastItem row = rememberLastItem();
     // Selectable advances the cursor to the next line, but its hit box stays on
     // the row it consumed. SameLine restores both Y and the line metrics so
     // the icon and filename are drawn inside that same clickable row.
@@ -1083,6 +1111,7 @@ extern "C" int dcad_gui_selectable_icon(const char* id, const char* label,
     ImGui::Image(texID, ImVec2(w, h));
     ImGui::SameLine(0, 4.0f * g_uiScale);
     ImGui::TextUnformatted(label);
+    restoreLastItem(row);
     return clicked ? 1 : 0;
 }
 
@@ -1546,4 +1575,121 @@ extern "C" void dcad_mesh_free(DcadMesh* mesh)
     mesh->vertices = nullptr;
     mesh->normals = nullptr;
     mesh->triangles = 0;
+}
+
+
+// --- Explorer: dialogs and drag and drop ------------------------------------
+extern "C" void dcad_gui_open_popup(const char* id) { ImGui::OpenPopup(id); }
+extern "C" int dcad_gui_begin_modal(const char* id)
+{
+    ImVec2 centre = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(centre, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    return ImGui::BeginPopupModal(id, nullptr,
+        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings) ? 1 : 0;
+}
+extern "C" void dcad_gui_close_current_popup(void) { ImGui::CloseCurrentPopup(); }
+// Text field that returns 1 when Enter is pressed; selects all on first focus.
+extern "C" int dcad_gui_input_text_enter(const char* label, char* buf,
+                                          int bufSize, float w)
+{
+    ImGui::SetNextItemWidth(w);
+    return ImGui::InputText(label, buf, static_cast<size_t>(bufSize),
+        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll)
+        ? 1 : 0;
+}
+extern "C" void dcad_gui_drag_source(const char* payload)
+{
+    if (ImGui::BeginDragDropSource())
+    {
+        ImGui::SetDragDropPayload("DCAD_PATH", payload, strlen(payload) + 1);
+        ImGui::TextUnformatted(payload);
+        ImGui::EndDragDropSource();
+    }
+}
+// The payload dropped on the last item, or null.
+extern "C" const char* dcad_gui_drop_target(void)
+{
+    static thread_local std::string dropped;
+    const char* result = nullptr;
+    if (ImGui::BeginDragDropTarget())
+    {
+        if (const ImGuiPayload* p = ImGui::AcceptDragDropPayload("DCAD_PATH"))
+        {
+            dropped = static_cast<const char*>(p->Data);
+            result = dropped.c_str();
+        }
+        ImGui::EndDragDropTarget();
+    }
+    return result;
+}
+
+
+// --- SVG preview ---------------------------------------------------------
+// nanosvg rasterises shapes only; text elements are drawn by the caller with
+// dcad_gui_overlay_text_sized so the preview stays crisp when zoomed.
+extern "C" void* dcad_gui_svg_load(const char* path, int maxDim,
+                                    float* docW, float* docH)
+{
+    NSVGimage* image = nsvgParseFromFile(path, "px", 96.0f);
+    if (!image) return nullptr;
+    const float w = image->width, h = image->height;
+    if (w <= 0.0f || h <= 0.0f) { nsvgDelete(image); return nullptr; }
+    *docW = w;
+    *docH = h;
+    const float scale = static_cast<float>(maxDim) / (w > h ? w : h);
+    const int pw = static_cast<int>(std::ceil(w * scale));
+    const int ph = static_cast<int>(std::ceil(h * scale));
+    std::vector<unsigned char> pixels(static_cast<size_t>(pw) * ph * 4, 255);
+    NSVGrasterizer* raster = nsvgCreateRasterizer();
+    nsvgRasterize(raster, image, 0, 0, scale, pixels.data(), pw, ph, pw * 4);
+    nsvgDeleteRasterizer(raster);
+    nsvgDelete(image);
+
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+#ifdef GL_GENERATE_MIPMAP
+    glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+#else
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+#endif
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, pw, ph, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, pixels.data());
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(texture));
+}
+extern "C" void dcad_gui_svg_free(void* tex)
+{
+    GLuint texture = static_cast<GLuint>(reinterpret_cast<uintptr_t>(tex));
+    if (texture) glDeleteTextures(1, &texture);
+}
+extern "C" void dcad_gui_push_clip(float x0, float y0, float x1, float y1)
+{
+    ImGui::GetWindowDrawList()->PushClipRect(ImVec2(x0, y0), ImVec2(x1, y1), true);
+}
+extern "C" void dcad_gui_pop_clip(void)
+{
+    ImGui::GetWindowDrawList()->PopClipRect();
+}
+extern "C" void dcad_gui_overlay_image(void* tex, float x0, float y0,
+                                        float x1, float y1)
+{
+    ImGui::GetWindowDrawList()->AddImage(
+        ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(tex))),
+        ImVec2(x0, y0), ImVec2(x1, y1));
+}
+extern "C" float dcad_gui_text_width_sized(const char* text, float size)
+{
+    return ImGui::GetFont()->CalcTextSizeA(size, 1e9f, 0.0f, text).x;
+}
+extern "C" void dcad_gui_overlay_text_sized(float x, float y, const char* text,
+                                             float size, float r, float g,
+                                             float b, float a)
+{
+    ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), size, ImVec2(x, y),
+        ImGui::GetColorU32(ImVec4(r, g, b, a)), text);
 }

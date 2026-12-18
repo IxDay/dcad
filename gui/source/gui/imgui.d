@@ -179,6 +179,20 @@ extern(C) nothrow @nogc
     int  dcad_gui_selectable(const(char)* label, int selected);
     int  dcad_gui_begin_item_context(const(char)* id);
     void dcad_gui_end_popup();
+    void* dcad_gui_svg_load(const(char)* path, int maxDim, float* docW, float* docH);
+    void dcad_gui_svg_free(void* tex);
+    void dcad_gui_push_clip(float x0, float y0, float x1, float y1);
+    void dcad_gui_pop_clip();
+    void dcad_gui_overlay_image(void* tex, float x0, float y0, float x1, float y1);
+    float dcad_gui_text_width_sized(const(char)* text, float size);
+    void dcad_gui_overlay_text_sized(float x, float y, const(char)* text, float size,
+                                     float r, float g, float b, float a);
+    void dcad_gui_open_popup(const(char)* id);
+    int  dcad_gui_begin_modal(const(char)* id);
+    void dcad_gui_close_current_popup();
+    int  dcad_gui_input_text_enter(const(char)* label, char* buf, int bufSize, float w);
+    void dcad_gui_drag_source(const(char)* payload);
+    const(char)* dcad_gui_drop_target();
     void dcad_gui_set_clipboard(const(char)* text);
     int  dcad_gui_checkbox(const(char)* label, int* v);
     int  dcad_gui_input_float(const(char)* label, float* v, float step);

@@ -221,7 +221,7 @@ string buildReport(ReportPart[] parts, string title)
     // --- 1. isometric view with overall dimensions and gaps -----------------
     auto iso = makeView([1.0, -1.0, 0.9]);
     y += 190;
-    body_.put(format(`<text class="sec" x="%s" y="%s">1. Isometric view: overall size and gaps between elements</text>` ~ "\n", num(M), num(y - 40)));
+    body_.put(format(`<text font-size="44" font-weight="bold" fill="#111" x="%s" y="%s">1. Isometric view: overall size and gaps between elements</text>` ~ "\n", num(M), num(y - 40)));
     {
         Frame f;
         foreach (c; corners(all)) { auto s = project(iso, c); f.add(s[0], s[1]); }
@@ -258,7 +258,7 @@ string buildReport(ReportPart[] parts, string title)
     }
 
     // --- 2. per-element sheets ---------------------------------------------
-    body_.put(format(`<text class="sec" x="%s" y="%s">2. Elements: front, top and right views with dimensions</text>` ~ "\n", num(M), num(y)));
+    body_.put(format(`<text font-size="44" font-weight="bold" fill="#111" x="%s" y="%s">2. Elements: front, top and right views with dimensions</text>` ~ "\n", num(M), num(y)));
     y += 40;
     immutable cellW = (W - 2 * M) / 3;
     immutable cellH = 380.0;
@@ -270,7 +270,7 @@ string buildReport(ReportPart[] parts, string title)
     ];
     foreach (i, e; elements)
     {
-        body_.put(format(`<text class="el" x="%s" y="%s">%s  -  %s x %s x %s mm</text>` ~ "\n",
+        body_.put(format(`<text font-size="34" font-weight="bold" fill="#333" x="%s" y="%s">%s  -  %s x %s x %s mm</text>` ~ "\n",
             num(M), num(y + 30), esc(e.name), formatMm(size(e.box, 0)),
             formatMm(size(e.box, 1)), formatMm(size(e.box, 2))));
         y += 50;
@@ -289,9 +289,9 @@ string buildReport(ReportPart[] parts, string title)
             immutable scale = min((cellW - 2 * pad) / bw, (cellH - 2 * pad) / bh);
             immutable ox = cx + (cellW - bw * scale) / 2 - f.minX * scale;
             immutable oy = y + (cellH - bh * scale) / 2 - f.minY * scale;
-            body_.put(format(`<rect class="cell" x="%s" y="%s" width="%s" height="%s"/>` ~ "\n",
+            body_.put(format(`<rect fill="none" stroke="#ccc" stroke-width="2" x="%s" y="%s" width="%s" height="%s"/>` ~ "\n",
                 num(cx + 6), num(y), num(cellW - 12), num(cellH)));
-            body_.put(format(`<text class="lab" x="%s" y="%s">%s</text>` ~ "\n",
+            body_.put(format(`<text font-size="24" font-weight="bold" fill="#777" x="%s" y="%s">%s</text>` ~ "\n",
                 num(cx + 20), num(y + 28), sh.label));
             paint(body_, meshes[i], sh.view, palette[i % palette.length], ox, oy, scale);
             immutable x0 = ox + f.minX * scale, x1 = ox + f.maxX * scale;
@@ -305,14 +305,15 @@ string buildReport(ReportPart[] parts, string title)
     }
 
     // --- 3. tables ------------------------------------------------------------
-    body_.put(format(`<text class="sec" x="%s" y="%s">3. Element sizes and volumes (mm)</text>` ~ "\n", num(M), num(y + 20)));
+    body_.put(format(`<text font-size="44" font-weight="bold" fill="#111" x="%s" y="%s">3. Element sizes and volumes (mm)</text>` ~ "\n", num(M), num(y + 20)));
     y += 60;
     void row(string[] cells, bool head)
     {
         immutable xs = [M, M + 520, M + 760, M + 1000, M + 1240];
         foreach (k, cell; cells)
-            body_.put(format(`<text class="%s" x="%s" y="%s">%s</text>` ~ "\n",
-                head ? "th" : "tr", num(xs[k]), num(y), esc(cell)));
+            body_.put(format(`<text %s x="%s" y="%s">%s</text>` ~ "\n",
+                head ? `font-size="28" font-weight="bold" fill="#111"`
+                     : `font-size="28" fill="#222"`, num(xs[k]), num(y), esc(cell)));
         y += 40;
     }
     row(["Element", "Width (X)", "Depth (Y)", "Height (Z)", "Volume (cm3)"], true);
@@ -322,7 +323,7 @@ string buildReport(ReportPart[] parts, string title)
     row(["Overall", formatMm(size(all, 0)), formatMm(size(all, 1)),
          formatMm(size(all, 2)), ""], true);
     y += 20;
-    body_.put(format(`<text class="sec" x="%s" y="%s">4. Gaps between elements (mm)</text>` ~ "\n", num(M), num(y + 20)));
+    body_.put(format(`<text font-size="44" font-weight="bold" fill="#111" x="%s" y="%s">4. Gaps between elements (mm)</text>` ~ "\n", num(M), num(y + 20)));
     y += 60;
     auto gaps = gapsBetween(elements);
     if (gaps.length == 0)
@@ -344,11 +345,7 @@ string buildReport(ReportPart[] parts, string title)
     o.put("<title>" ~ esc(title) ~ "</title>\n");
     o.put("<desc>Isometric view, element sheets and dimension tables. Units mm.</desc>\n");
     o.put(format(`<rect width="%s" height="%s" fill="#fff"/>` ~ "\n", num(W), num(y)));
-    o.put("<style>.main{font-size:60px;font-weight:bold;fill:#111}.sec{font-size:44px;font-weight:bold;fill:#111}"
-          ~ ".el{font-size:34px;font-weight:bold;fill:#333}.lab{font-size:24px;font-weight:bold;fill:#777}"
-          ~ ".cell{fill:none;stroke:#ccc;stroke-width:2}.th{font-size:28px;font-weight:bold;fill:#111}"
-          ~ ".tr{font-size:28px;fill:#222}</style>\n");
-    o.put(format(`<text class="main" x="%s" y="80">%s</text>` ~ "\n", num(M), esc(title)));
+    o.put(format(`<text font-size="60" font-weight="bold" fill="#111" x="%s" y="80">%s</text>` ~ "\n", num(M), esc(title)));
     o.put(`<g transform="translate(0 0)">` ~ "\n");
     o.put(body_.data);
     o.put("</g>\n</svg>\n");

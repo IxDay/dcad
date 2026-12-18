@@ -16,7 +16,7 @@ import std.file : exists, isDir, mkdirRecurse, readText, write, dirEntries, Span
 import std.json : parseJSON, JSONType;
 import std.path : relativePath, absolutePath, baseName, buildNormalizedPath, buildPath,
                   dirName, extension;
-import std.process : execute;
+import std.process : execute, Config;
 import std.algorithm.searching : canFind, countUntil, endsWith, startsWith;
 import std.string : strip, splitLines;
 
@@ -463,6 +463,51 @@ private string chooseFolder(string prompt)
             if (path.length) return path;
         }
     }
+    return null;
+}
+
+/// Ask whether the new project should also be a git repository. A native
+/// folder picker cannot carry a checkbox, so this is a second native prompt
+/// right after it. Returns false on "No", cancel or when no dialog exists.
+bool askInitGit()
+{
+    enum question = "Also initialize a git repository (branch main) in the project folder?";
+    version (OSX)
+    {
+        auto r = execute(["osascript", "-e",
+            `button returned of (display dialog "` ~ question ~
+            `" buttons {"No", "Yes"} default button "Yes" with title "New project")`]);
+        return r.status == 0 && strip(r.output) == "Yes";
+    }
+    else version (Windows)
+    {
+        auto r = execute(["powershell.exe", "-NoProfile", "-Command",
+            `Add-Type -AssemblyName System.Windows.Forms; ` ~
+            `$r = [System.Windows.Forms.MessageBox]::Show('` ~ question ~
+            `', 'New project', 'YesNo'); Write-Output $r`]);
+        return r.status == 0 && strip(r.output) == "Yes";
+    }
+    else
+    {
+        auto r = execute(["zenity", "--question", "--title=New project",
+                          "--text=" ~ question]);
+        return r.status == 0;
+    }
+}
+
+/// `git init -b main` at the project root (no-op when it is already a
+/// repository). Returns an error message, or null on success.
+string initGitRepo(string dir)
+{
+    if (exists(buildPath(dir, ".git"))) return null;
+    try
+    {
+        auto r = execute(["git", "init", "-b", "main"], null,
+                         Config.none, size_t.max, dir);
+        if (r.status != 0) return "git init failed: " ~ strip(r.output);
+    }
+    catch (Exception e)
+        return "git init failed: " ~ e.msg;
     return null;
 }
 

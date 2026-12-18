@@ -405,6 +405,22 @@ private string compilerExecutable(string repoRoot)
         immutable bundled = buildPath(repoRoot, "toolchain", "bin", "ldc2");
         if (exists(bundled)) return bundled;
     }
+    // Apps launched from Finder get a minimal PATH without Homebrew/mise, so
+    // probe the usual install locations before trusting PATH.
+    version (Posix)
+    {
+        import std.process : environment;
+        string[] dirs = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin",
+                         "/opt/local/bin"];
+        immutable home = environment.get("HOME", "");
+        if (environment.get("DCAD_NO_COMPILER_PROBE", "").length)
+            dirs = null;   // tests simulate a machine without a compiler
+        else if (home.length)
+            dirs ~= [buildPath(home, ".local", "bin"),
+                     buildPath(home, "bin"), buildPath(home, "dlang", "ldc", "bin")];
+        foreach (d; dirs)
+            if (exists(buildPath(d, "ldc2"))) return buildPath(d, "ldc2");
+    }
     return "ldc2";
 }
 

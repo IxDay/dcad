@@ -1533,6 +1533,8 @@ int main(string[] args)
     immutable savedPath = environment.get("PATH", "");
     scope(exit) environment["PATH"] = savedPath;
     environment["PATH"] = workDir;
+    environment["DCAD_NO_COMPILER_PROBE"] = "1";
+    scope(exit) environment.remove("DCAD_NO_COMPILER_PROBE");
     immutable bareWorkDir = buildPath(workDir, "no-compiler");
     mkdirRecurse(bareWorkDir);
     auto bareHost = new ScriptHost(bareWorkDir, workDir);

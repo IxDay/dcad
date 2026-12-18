@@ -184,6 +184,7 @@ final class AgentSessionRunner
         auto finish = AgentFinishReason.unknown;
         auto changes = new AgentChangeRecorder(projectRoot);
         bool failed;
+        int emptySteps;
 
         bool isCancelled()
         {
@@ -314,6 +315,35 @@ final class AgentSessionRunner
             }
 
             emit(event("session.step.ended", baseData()));
+
+            // A step that only "thought" (no visible text, no tool call) used
+            // to end the run as a success, so the user saw nothing happen and
+            // every follow-up stalled the same way. Nudge the model to act;
+            // give up loudly after two tries. The reasoning-only message is
+            // dropped so it is not replayed and inflated on every request.
+            if (!strip(accumulated).length && !pendingCalls.length)
+            {
+                if (emptySteps < 2)
+                {
+                    emptySteps++;
+                    messages ~= AgentChatMessage("user",
+                        "Your last turn produced no answer and no tool call. "
+                        ~ "Stop deliberating and act now: call the file tools "
+                        ~ "to read, create or edit what the request needs "
+                        ~ "(files or folders may be missing - recreate them), "
+                        ~ "or reply with a short answer.");
+                    saveCheckpoint();
+                    finish = AgentFinishReason.unknown;
+                    continue;
+                }
+                stageChanges(changes, emit);
+                JSONValue[string] dataObj = baseDataObject();
+                dataObj["error"] = JSONValue("the model returned no answer "
+                    ~ "and no tool call (finish: " ~ finishReasonText(finish)
+                    ~ "); resend the request or run /models to switch model");
+                emit(event("session.execution.failed", JSONValue(dataObj)));
+                return;
+            }
 
             JSONValue encodedCalls = JSONValue.emptyArray;
             if (finish == AgentFinishReason.toolCalls && pendingCalls.length)

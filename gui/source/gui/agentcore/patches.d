@@ -104,6 +104,32 @@ private struct ContentSnapshot
     string text;
 }
 
+/// File text, or false for binary and unreadable files. Snapshots are text
+/// diffs, so exports (.glb), bytecode and the like must never abort a tool.
+private bool readUtf8(string path, out string text)
+{
+    import std.file : read;
+    import std.utf : validate;
+    try
+    {
+        auto bytes = cast(string) read(path);
+        validate(bytes);
+        text = bytes;
+        return true;
+    }
+    catch (Exception)
+        return false;
+}
+
+/// Agent state, exports, repository data and caches are not part of a diff.
+private bool untracked(string relative)
+{
+    import std.algorithm.searching : canFind;
+    foreach (dir; [".dcad/", ".git/", "out/", "node_modules/"])
+        if (relative.startsWith(dir)) return true;
+    return relative.canFind("__pycache__/");
+}
+
 /// Captures original file contents before project tools mutate them.
 final class AgentChangeRecorder
 {
@@ -125,7 +151,8 @@ final class AgentChangeRecorder
 
         ContentSnapshot snapshot;
         snapshot.exists = exists(path);
-        if (snapshot.exists) snapshot.text = readText(path);
+        if (snapshot.exists && !readUtf8(path, snapshot.text))
+            return;     // binary or unreadable: not part of a text diff
         snapshots[relative.idup] = snapshot;
     }
 
@@ -135,10 +162,11 @@ final class AgentChangeRecorder
     {
         foreach (entry; dirEntries(root, SpanMode.depth))
         {
-            if (entry.isDir || baseName(entry.name) == ".dcad") continue;
+            if (entry.isDir) continue;
             auto relative = entry.name[root.length .. $];
             while (relative.length && (relative[0] == '/' || relative[0] == '\\'))
                 relative = relative[1 .. $];
+            if (untracked(relative)) continue;
             capture(relative);
         }
     }
@@ -148,11 +176,11 @@ final class AgentChangeRecorder
     {
         foreach (entry; dirEntries(root, SpanMode.depth))
         {
-            if (entry.isDir || baseName(entry.name) == ".dcad") continue;
+            if (entry.isDir) continue;
             auto relative = entry.name[root.length .. $];
             while (relative.length && (relative[0] == '/' || relative[0] == '\\'))
                 relative = relative[1 .. $];
-            if (relative in snapshots) continue;
+            if (untracked(relative) || relative in snapshots) continue;
 
             snapshots[relative.idup] = ContentSnapshot(false, null);
         }
@@ -173,7 +201,7 @@ final class AgentChangeRecorder
 
             ContentSnapshot current;
             current.exists = exists(path);
-            if (current.exists) current.text = readText(path);
+            if (current.exists && !readUtf8(path, current.text)) continue;
             if (snapshot.exists == current.exists && snapshot.text == current.text)
                 continue;
 
@@ -437,4 +465,22 @@ JSONValue revertEventData(AgentPatchSet set)
     JSONValue[string] data;
     data["revert"] = JSONValue(revert);
     return JSONValue(data);
+}
+
+unittest
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, write;
+    auto dir = buildPath(tempDir, "dcad-recorder-test");
+    mkdirRecurse(buildPath(dir, "out"));
+    scope(exit) rmdirRecurse(dir);
+    write(buildPath(dir, "a.d"), "module a;\n");
+    write(buildPath(dir, "out", "model.glb"), cast(ubyte[]) [0x67, 0xFF, 0xFE, 0x80]);
+    write(buildPath(dir, "blob.bin"), cast(ubyte[]) [0x01, 0xC3, 0x28]);
+
+    auto recorder = new AgentChangeRecorder(dir);
+    recorder.captureAll();            // must not throw on binary files
+    write(buildPath(dir, "a.d"), "module a;\nint x;\n");
+    recorder.captureMissing();
+    auto diffs = recorder.diffs();
+    assert(diffs.length == 1 && diffs[0].file == "a.d");
 }
