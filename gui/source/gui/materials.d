@@ -33,7 +33,9 @@ bool materialColor(string name, out double[3] rgb)
         case "bitumen": case "damp-proof": case "dpc": case "membrane":
             rgb = [0.12, 0.12, 0.13]; return true;
         case "wood": case "timber": case "douglas":
-            rgb = [0.78, 0.55, 0.30]; return true;
+            // Same colour as the viewport's default surface (viewport.d
+            // defaultBase), so unspecified and "wood" parts look alike.
+            rgb = [0.972, 0.812, 0.580]; return true;
         case "pine": case "light-wood":
             rgb = [0.91, 0.76, 0.55]; return true;
         case "steel": case "metal":

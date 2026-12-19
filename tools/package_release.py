@@ -29,6 +29,8 @@ PLIST = """<?xml version="1.0" encoding="UTF-8"?>
   <string>dcad</string>
   <key>CFBundleExecutable</key>
   <string>dcad-gui</string>
+  <key>CFBundleIconFile</key>
+  <string>dcad</string>
   <key>CFBundleIdentifier</key>
   <string>io.github.ixday.dcad</string>
   <key>CFBundleName</key>
@@ -55,6 +57,27 @@ MACHO_MAGICS = (
     b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce",
     b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
 )
+
+
+def make_icns(png, out):
+    """Build dcad.icns from the 1024 px master with sips + iconutil (macOS)."""
+    import tempfile
+    sips, iconutil = shutil.which("sips"), shutil.which("iconutil")
+    if not (png.exists() and sips and iconutil):
+        print("  warning: app icon not generated (sips/iconutil/png missing)")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        iconset = Path(tmp) / "dcad.iconset"
+        iconset.mkdir()
+        for base in (16, 32, 128, 256, 512):
+            for scale in (1, 2):
+                px = base * scale
+                name = f"icon_{base}x{base}" + ("@2x" if scale == 2 else "")
+                subprocess.run([sips, "-z", str(px), str(px), str(png),
+                                "--out", str(iconset / (name + ".png"))],
+                               check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([iconutil, "-c", "icns", str(iconset), "-o", str(out)],
+                       check=True)
 
 
 def quiet_run(args):
@@ -113,6 +136,8 @@ def build_app(bundle_dir, version):
         else:
             shutil.copy2(item, target)
 
+    make_icns(ROOT / "gui" / "assets" / "dcad-icon.png",
+              resources / "dcad.icns")
     (contents / "Info.plist").write_text(
         PLIST.format(version=html.escape(version)), encoding="utf-8")
 

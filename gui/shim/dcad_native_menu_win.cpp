@@ -98,3 +98,5 @@ extern "C" void dcad_native_menu_poll()
     // Win32 dispatches WM_COMMAND through the standard message loop, which
     // GLFW pumps in glfwPollEvents().
 }
+
+extern "C" void dcad_set_app_icon(const char*) {}

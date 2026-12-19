@@ -52,6 +52,9 @@ struct Project
 
     string description;
 
+    /// Set by `create` when `git init` failed (null on success).
+    string gitError;
+
     /// Absolute path of the assembly entry source.
     string entryPath() const
     {
@@ -189,6 +192,7 @@ struct Project
         result.writeScaffoldFiles();
         enforce(exists(result.entryPath),
                 "project template is missing entry: " ~ result.entry);
+        result.gitError = initGitRepo(target);
         return result;
     }
 
@@ -466,37 +470,9 @@ private string chooseFolder(string prompt)
     return null;
 }
 
-/// Ask whether the new project should also be a git repository. A native
-/// folder picker cannot carry a checkbox, so this is a second native prompt
-/// right after it. Returns false on "No", cancel or when no dialog exists.
-bool askInitGit()
-{
-    enum question = "Also initialize a git repository (branch main) in the project folder?";
-    version (OSX)
-    {
-        auto r = execute(["osascript", "-e",
-            `button returned of (display dialog "` ~ question ~
-            `" buttons {"No", "Yes"} default button "Yes" with title "New project")`]);
-        return r.status == 0 && strip(r.output) == "Yes";
-    }
-    else version (Windows)
-    {
-        auto r = execute(["powershell.exe", "-NoProfile", "-Command",
-            `Add-Type -AssemblyName System.Windows.Forms; ` ~
-            `$r = [System.Windows.Forms.MessageBox]::Show('` ~ question ~
-            `', 'New project', 'YesNo'); Write-Output $r`]);
-        return r.status == 0 && strip(r.output) == "Yes";
-    }
-    else
-    {
-        auto r = execute(["zenity", "--question", "--title=New project",
-                          "--text=" ~ question]);
-        return r.status == 0;
-    }
-}
-
 /// `git init -b main` at the project root (no-op when it is already a
-/// repository). Returns an error message, or null on success.
+/// repository). Every new project gets one, with `.dcad/` in its .gitignore.
+/// Returns an error message, or null on success.
 string initGitRepo(string dir)
 {
     if (exists(buildPath(dir, ".git"))) return null;
@@ -504,7 +480,15 @@ string initGitRepo(string dir)
     {
         auto r = execute(["git", "init", "-b", "main"], null,
                          Config.none, size_t.max, dir);
-        if (r.status != 0) return "git init failed: " ~ strip(r.output);
+        if (r.status != 0)
+        {
+            // git before 2.28 has no -b: init, then point HEAD at main.
+            r = execute(["git", "init"], null, Config.none, size_t.max, dir);
+            if (r.status != 0) return "git init failed: " ~ strip(r.output);
+            r = execute(["git", "symbolic-ref", "HEAD", "refs/heads/main"],
+                        null, Config.none, size_t.max, dir);
+            if (r.status != 0) return "git init failed: " ~ strip(r.output);
+        }
     }
     catch (Exception e)
         return "git init failed: " ~ e.msg;

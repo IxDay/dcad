@@ -140,6 +140,70 @@ void debugState(string key, string value)
     }
 }
 
+// ---------------------------------------------------------------------------
+// UI stall watchdog
+
+private __gshared long g_beatMs;          // last heartbeat, ms since start
+private __gshared bool g_watching;
+
+/// Call once per UI frame. In debug mode a watchdog thread reports any gap
+/// longer than 400 ms: how long, in which phase, and (macOS) a `sample` of the
+/// process written next to the log so the blocking call is visible.
+void debugHeartbeat()
+{
+    if (!g_on) return;
+    immutable nowMs = (MonoTime.currTime - g_start).total!"msecs";
+    if (g_watching && g_beatMs > 0 && nowMs - g_beatMs > 400)
+        dlog("UI resumed after a %d ms freeze", nowMs - g_beatMs);
+    g_beatMs = nowMs;
+    if (g_watching) return;
+    g_watching = true;
+    import core.thread : Thread;
+    import core.time : msecs;
+    auto t = new Thread({
+        long reported = -1;
+        int count;
+        while (true)
+        {
+            Thread.sleep(100.msecs);
+            immutable now = (MonoTime.currTime - g_start).total!"msecs";
+            immutable gap = now - g_beatMs;
+            if (gap > 400 && reported != g_beatMs)
+            {
+                reported = g_beatMs;
+                string phase;
+                synchronized (g_lock)
+                    foreach (ref sl; g_state)
+                        if (sl.keyLen && sl.key[0 .. sl.keyLen] == "phase")
+                            phase = sl.val[0 .. sl.valLen].idup;
+                dlog("UI STALL: no frame for %d ms (phase: %s, file: %s)", gap,
+                     phase.length ? phase : "(none)", stateValue("file"));
+                version (OSX)
+                {
+                    import std.process : spawnProcess, Config;
+                    import std.conv : to;
+                    import core.sys.posix.unistd : getpid;
+                    try spawnProcess(["sample", getpid().to!string, "1",
+                                      "-file", g_path ~ ".stall-" ~ (++count).to!string ~ ".txt"],
+                                     null, Config.none);
+                    catch (Exception) {}
+                }
+            }
+        }
+    });
+    t.isDaemon = true;
+    t.start();
+}
+
+private string stateValue(string key)
+{
+    synchronized (g_lock)
+        foreach (ref sl; g_state)
+            if (sl.keyLen && sl.key[0 .. sl.keyLen] == key)
+                return sl.val[0 .. sl.valLen].idup;
+    return "";
+}
+
 /// Mark the start of a phase that may crash (e.g. running a plugin). Logs it
 /// and stores it as state "phase"; `debugPhaseEnd` clears it.
 void debugPhase(string what)

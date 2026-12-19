@@ -231,3 +231,5 @@ extern "C" void dcad_native_menu_poll()
         }
     }
 }
+
+extern "C" void dcad_set_app_icon(const char*) {}

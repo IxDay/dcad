@@ -114,6 +114,11 @@ VS";
 /// highlight tint; only the base colour / lighting term differs.
 enum ShaderMode { vscodeYellow, wood }
 
+/// The one default surface colour, passed to whichever shader is active so a
+/// part without a material, a lone element and the "wood" preset all agree.
+/// Must match the "wood" preset in gui.materials.
+enum float[4] defaultBase = [0.972f, 0.812f, 0.580f, 1f];
+
 /// A projected world-axis label. Coordinates are normalized to the viewport
 /// image (0..1, origin top-left), so the UI can place it without knowing the
 /// framebuffer pixel size.
@@ -334,6 +339,7 @@ private:
     MeshGpu[] partMeshes;
     float[3][] partOffsets;
     float[4][] partColors;   // rgb + 1 when the part has its own material
+    float[4] meshColor = defaultBase;   // colour of the single (non-part) mesh
     int highlightPart = -1;
     // Contact-shadow pass (parts only).
     uint idFbo, idTex, idDepthRb, postFbo, postTex, quadVbo;
@@ -729,6 +735,9 @@ public:
     /// Per-part material colours (rgb plus 1 = use it, 0 = shader default).
     void setPartColors(float[4][] colors) { partColors = colors.dup; }
 
+    /// Colour of a single (non-part) shape, from its `dcadMaterial()`.
+    void setMeshColor(float[4] c) { meshColor = c; }
+
     /// Surface shading selected from the View > Shader menu.
     void setShaderMode(ShaderMode mode) nothrow { shaderMode = mode; }
     ShaderMode currentShaderMode() const nothrow { return shaderMode; }
@@ -797,7 +806,8 @@ public:
             {
                 float[3] zero = [0f, 0f, 0f];
                 glUniform1f(highlightLocs[si], 0f);
-                glUniform4f(baseLocs[si], 0f, 0f, 0f, 0f);
+                glUniform4f(baseLocs[si], meshColor[0], meshColor[1],
+                            meshColor[2], meshColor[3]);
                 drawMesh(mesh, zero, si);
             }
             else
@@ -806,7 +816,7 @@ public:
                     glUniform1f(highlightLocs[si],
                                 highlightPart == cast(int) i ? 1f : 0f);
                     immutable c = i < partColors.length
-                        ? partColors[i] : [0f, 0f, 0f, 0f];
+                        ? partColors[i] : defaultBase;
                     glUniform4f(baseLocs[si], c[0], c[1], c[2], c[3]);
                     drawMesh(p, partOffsets[i], si);
                 }

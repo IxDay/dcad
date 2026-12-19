@@ -21,8 +21,9 @@ import std.file : write, remove, exists, readText, dirEntries, SpanMode;
 import std.path : buildPath, dirName, baseName;
 import std.process : Config, execute, environment;
 import std.regex : ctRegex, matchFirst, replaceFirst;
+import core.atomic : atomicLoad, atomicStore;
 import std.algorithm.sorting : sort;
-import std.algorithm.searching : canFind, startsWith;
+import std.algorithm.searching : canFind, endsWith, startsWith;
 import std.path : dirSeparator;
 import std.string : replace, toStringz, fromStringz, strip;
 import std.conv : to;
@@ -46,7 +47,14 @@ import std.range;
 import std.conv : to;
 import std.string : format;
 
-private char[16384] g_errorBuf;
+private __gshared char[64] g_materialBuf;
+private void setMaterial(string name) {
+    g_materialBuf[] = 0;
+    auto n = name.length < g_materialBuf.length - 1 ? name.length : g_materialBuf.length - 1;
+    g_materialBuf[0 .. n] = name[0 .. n];
+}
+
+private __gshared char[16384] g_errorBuf;
 private void setError(string msg) {
     g_errorBuf[] = 0;
     auto s = msg ~ "\0";
@@ -110,14 +118,14 @@ private string partId(T)(ref T part) {
  * collector, so AA/array globals get collected between frames. C++ shape
  * clones are used for the same reason. Scripts that do not opt in pay
  * nothing. */
-private void** g_animShapePtrs;
-private char** g_animNames;
-private char** g_animIds;
-private char** g_animMaterials;
-private size_t g_animShapeCount;
-private double* g_poseData;
-private size_t g_poseFrames;
-private size_t g_poseParts;
+private __gshared void** g_animShapePtrs;
+private __gshared char** g_animNames;
+private __gshared char** g_animIds;
+private __gshared char** g_animMaterials;
+private __gshared size_t g_animShapeCount;
+private __gshared double* g_poseData;
+private __gshared size_t g_poseFrames;
+private __gshared size_t g_poseParts;
 
 private void captureAnimation(Parts, Poses)(Parts parts, Poses poses)
 {
@@ -222,6 +230,11 @@ private string moduleBodyEnd(string modName)
         else static if (__traits(compiles, dcadParts()))
             captureAnimation(dcadParts(), (double[3][string][]).init);
 
+        // Optional: an element file names its own material so it looks the
+        // same alone as inside its parent's assembly.
+        static if (__traits(compiles, dcadMaterial()))
+            setMaterial(dcadMaterial());
+
         Shape finalShape;
         static if (__traits(compiles, dcadMain()))
             finalShape = toShape(dcadMain());
@@ -247,6 +260,11 @@ private enum string tail = q"TAIL_END
 extern(C) export const(char)* dcad_script_error()
 {
     return g_errorBuf.ptr;
+}
+
+extern(C) export const(char)* dcad_script_material()
+{
+    return g_materialBuf.ptr;
 }
 
 extern(C) export int dcad_anim_part_count()
@@ -350,7 +368,7 @@ private enum moduleDecl = ctRegex!`(?m)^\s*module\s+[\w.]+\s*;`;
 
 // Bump this whenever the generated wrapper ABI or compile flags change. It is
 // part of the key for plugins precompiled at release-build time.
-private enum string pluginCacheVersion = "dcad-plugin-key-v1";
+private enum string pluginCacheVersion = "dcad-plugin-key-v4";
 
 private void hashByte(ref ulong hash, ubyte b)
 {
@@ -454,8 +472,21 @@ private:
     DynamicLibrary lib;
     string loadedDylibPath;
     bool ownsDylib;
+    /// Per-project cache (`<project>/.dcad/cache`): compiled plugins keyed by
+    /// the hash of every source, plus LDC's own object cache. It lives inside
+    /// the project so the project stays self-contained. Null when the project
+    /// has no `.dcad` folder (samples, headless tests).
+    string cacheDir;
+    /// Set while a worker thread is replacing the loaded plugin; the accessors
+    /// below then report nothing so the GUI thread never touches a plugin that
+    /// is being unloaded.
+    shared bool busyFlag;
 
 public:
+    /// Mark the host busy (worker running a job) or idle.
+    void setBusy(bool value) { atomicStore(busyFlag, value); }
+    bool isBusy() { return atomicLoad(busyFlag); }
+
     this(string workDir, string repoRoot)
     {
         this(workDir, repoRoot, repoRoot);
@@ -476,6 +507,9 @@ public:
             : projectRoot;
         importPaths = [scriptDir];
         projectDir = scriptDir;
+        if (projectRoot != repoRoot &&
+            exists(buildPath(projectRoot, ".dcad")))
+            cacheDir = buildPath(projectRoot, ".dcad", "cache");
         refreshSources();
         buildLinkArgs();
     }
@@ -565,7 +599,71 @@ public:
                     stderr.writeln("script cache: exception ", e.msg);
             }
         }
-        return compile(source);
+        // Project cache: a plugin compiled from exactly these sources before.
+        immutable cached = projectCachePath(source);
+        if (cached.length && exists(cached))
+        {
+            try
+            {
+                // Touch so pruning keeps recently used entries.
+                import std.datetime : Clock;
+                import std.file : setTimes;
+                setTimes(cached, Clock.currTime, Clock.currTime);
+            }
+            catch (Exception) {}
+            return PreparedPlugin(cached, false, null);
+        }
+        auto built = compile(source);
+        if (built.ok() && cached.length)
+            return storeInProjectCache(built, cached);
+        return built;
+    }
+
+    /// Cache location for this source set, or null without a project cache.
+    private string projectCachePath(string source)
+    {
+        if (!cacheDir.length) return null;
+        ulong hash = 1469598103934665603UL;
+        hashText(hash, sourceCacheKey(source));
+        // A moved app or a different compiler must not reuse old images.
+        hashText(hash, repoRoot);
+        hashText(hash, compilerExecutable(repoRoot));
+        return buildPath(cacheDir, "plugins", hexKey(hash) ~ sharedLibraryExtension());
+    }
+
+    /// Copy a freshly compiled plugin into the project cache (best effort) and
+    /// prune old entries. Returns the cached image, or the original on failure.
+    private PreparedPlugin storeInProjectCache(PreparedPlugin built, string target)
+    {
+        import std.file : copy, mkdirRecurse, rename;
+        try
+        {
+            mkdirRecurse(dirName(target));
+            immutable tmp = target ~ ".tmp";
+            copy(built.path, tmp);
+            rename(tmp, target);
+            if (built.owned && exists(built.path)) remove(built.path);
+            pruneProjectCache(dirName(target), 24);
+            return PreparedPlugin(target, false, null);
+        }
+        catch (Exception)
+            return built;
+    }
+
+    private static void pruneProjectCache(string dir, size_t keep)
+    {
+        import std.file : timeLastModified;
+        import std.algorithm.sorting : sort;
+        try
+        {
+            string[] files;
+            foreach (e; dirEntries(dir, SpanMode.shallow))
+                if (e.isFile && !e.name.endsWith(".tmp")) files ~= e.name;
+            if (files.length <= keep) return;
+            files.sort!((a, b) => timeLastModified(a) > timeLastModified(b));
+            foreach (old; files[keep .. $]) remove(old);
+        }
+        catch (Exception) {}
     }
 
     /// Load a prepared plugin and run its entry point. dlopen, OCCT shape
@@ -580,6 +678,10 @@ public:
         auto result = loadPlugin(prepared.path, prepared.owned);
         if (!result.ok() && !prepared.owned && source.length)
         {
+            // A cached image that no longer loads must not be offered again.
+            if (cacheDir.length && prepared.path.startsWith(cacheDir) &&
+                exists(prepared.path))
+                remove(prepared.path);
             auto fallback = compile(source);
             if (fallback.ok())
             {
@@ -726,6 +828,13 @@ public:
             // druntime/Phobos keeps released plugins self-contained.
             cmd ~= "-link-defaultlib-shared=false";
         }
+        // LDC's object cache skips recompiling modules whose source did not
+        // change (utils.d, dimensions.d, ...), which is most of a build.
+        if (cacheDir.length)
+            // Versioned like the plugin key: an object cached from an older
+            // wrapper layout must never be linked into a new plugin (a stale
+            // one made assemblies lose their parts).
+            cmd ~= "-cache=" ~ buildPath(cacheDir, "ldc-" ~ pluginCacheVersion);
         cmd ~= ["-I", buildPath(repoRoot, "source")];
         foreach (p; importPaths)
             cmd ~= ["-I", p];
@@ -755,6 +864,17 @@ public:
         return PreparedPlugin(dylibPath, true, null);
     }
 
+    /// Material the element file declared with `dcadMaterial()`, or empty.
+    string scriptMaterial()
+    {
+        if (!lib.loaded || isBusy) return null;
+        alias Fn = extern(C) const(char)* function();
+        auto fn = cast(Fn) lib.symbol("dcad_script_material");
+        if (fn is null) return null;
+        auto p = fn();
+        return p is null ? null : fromStringz(p).idup;
+    }
+
     /// True when the loaded script exported at least one animation part.
     bool hasAnimation()
     {
@@ -763,7 +883,7 @@ public:
 
     int animPartCount()
     {
-        if (!lib.loaded) return 0;
+        if (!lib.loaded || isBusy) return 0;
         alias Fn = extern(C) int function();
         auto fn = cast(Fn) lib.symbol("dcad_anim_part_count");
         return fn is null ? 0 : fn();
@@ -772,7 +892,7 @@ public:
     /// Raw pointer to a part shape; valid until the next run() unloads the plugin.
     const(void)* animPartShape(int i)
     {
-        if (!lib.loaded) return null;
+        if (!lib.loaded || isBusy) return null;
         alias Fn = extern(C) const(void)* function(int);
         auto fn = cast(Fn) lib.symbol("dcad_anim_part_shape");
         return fn is null ? null : fn(i);
@@ -781,7 +901,7 @@ public:
     /// Display name for an animation part; valid until the next run().
     string animPartName(int i)
     {
-        if (!lib.loaded) return null;
+        if (!lib.loaded || isBusy) return null;
         alias Fn = extern(C) const(char)* function(int);
         auto fn = cast(Fn) lib.symbol("dcad_anim_part_name");
         if (fn is null) return null;
@@ -792,7 +912,7 @@ public:
     /// Stable id for an animation part, used to find its source module.
     string animPartId(int i)
     {
-        if (!lib.loaded) return null;
+        if (!lib.loaded || isBusy) return null;
         alias Fn = extern(C) const(char)* function(int);
         auto fn = cast(Fn) lib.symbol("dcad_anim_part_id");
         if (fn is null) return null;
@@ -803,7 +923,7 @@ public:
     /// Material name or "#rrggbb" for an animation part; empty when unset.
     string animPartMaterial(int i)
     {
-        if (!lib.loaded) return null;
+        if (!lib.loaded || isBusy) return null;
         alias Fn = extern(C) const(char)* function(int);
         auto fn = cast(Fn) lib.symbol("dcad_anim_part_material");
         if (fn is null) return null;
@@ -814,7 +934,7 @@ public:
     /// 3 doubles (dx,dy,dz) per part at normalised time t.
     double[] animPose(double t, int count)
     {
-        if (!lib.loaded || count <= 0) return null;
+        if (!lib.loaded || isBusy || count <= 0) return null;
         alias Fn = extern(C) void function(double, double*);
         auto fn = cast(Fn) lib.symbol("dcad_anim_pose");
         if (fn is null) return null;

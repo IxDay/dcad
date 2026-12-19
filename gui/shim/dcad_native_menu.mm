@@ -158,3 +158,16 @@ extern "C" void dcad_native_menu_poll()
     // AppKit dispatches menu events through its own run loop, which GLFW
     // already drives on macOS.
 }
+
+/* Dock / Cmd+Tab icon for runs that are not a packaged .app (a source
+ * checkout): a bundle's own Info.plist icon already covers the packaged app.
+ * `pngPath` is the 1024 px master from gui/assets. */
+extern "C" void dcad_set_app_icon(const char* pngPath)
+{
+    if (!pngPath || !*pngPath) return;
+    @autoreleasepool {
+        NSImage* image = [[NSImage alloc] initWithContentsOfFile:
+            [NSString stringWithUTF8String:pngPath]];
+        if (image) [NSApplication sharedApplication].applicationIconImage = image;
+    }
+}

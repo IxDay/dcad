@@ -215,6 +215,14 @@ Pose[] dcadPoses()       { return poses(); }      // from the root motion.d
   `dcadPoses()`: the viewer, the parent and the export need these names.
 - Keep files small and named for what they build; numbers live in
   `dimensions.d`.
+- Speed: boolean operations (`unionAll`, cuts) cost seconds. Model each
+  distinct piece once per call (`auto beam = longBeam();`) and place copies with
+  `moved(beam, ...)`/`shifted`; never call a piece's builder inside a loop or
+  once per copy. Every file click reruns the element, so slow builds are felt.
+- Every leaf element file (the ones that only have `build()`) ends with
+  `string dcadMaterial() { return "wood"; }` (preset name or "#rrggbb"), the
+  same material its parent's `NamedPart` uses, so the piece looks identical
+  alone and inside the assembly. Without it the default surface colour is used.
 - Never change `utils.d` signatures; extend it only if no helper fits.
 - Scratch files, Python helpers and intermediate data go in `.dcad/work`
   (`$DCAD_WORK`), never in the project root. Exports go in `out/`

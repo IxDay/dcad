@@ -17,6 +17,7 @@ import std.file : getcwd, rmdirRecurse, mkdirRecurse, exists, readText, write, d
 import std.path : absolutePath, buildPath, baseName, dirName, extension, relativePath;
 import std.uni : toLower;
 import gui.git_status : GitState, GitStatusMap, GitStatusWatcher;
+import gui.script_job : ScriptJobRunner, JobDone;
 import gui.angles : AngleMark, oddAngles, formatDegrees;
 import std.string : toStringz, fromStringz, format, splitLines, startsWith,
                     endsWith, indexOf, lastIndexOf, strip, stripRight;
@@ -24,7 +25,7 @@ import std.algorithm.sorting : sort;
 import std.algorithm.searching : canFind, any;
 import std.array : array, join, split;
 import std.conv : to;
-import std.math : cos, sqrt;
+import std.math : cos, exp, sqrt;
 import std.process : environment;
 import core.thread.osthread : Thread;
 import core.time : dur;
@@ -37,10 +38,10 @@ import gui.agent_commands : parseAgentCommand, agentCommandArgs,
                             agentCommandHelp, agentModelPickerMove;
 import gui.agentcore.native_transport : AgentNativeTransport;
 import gui.platform : processId, nativeHandles, resourceRoot;
-import gui.debuglog : initDebug, dlog, debugState, debugPhase, debugPhaseEnd;
+import gui.debuglog : initDebug, dlog, debugState, debugPhase, debugPhaseEnd, debugHeartbeat;
 import gui.project : Project, ProjectChoice, askProjectChoice,
                      chooseExistingProject, chooseProjectParent,
-                     fallbackProjectRoot, newProjectRoot, askInitGit, initGitRepo;
+                     fallbackProjectRoot, newProjectRoot;
 import gui.recent_projects : recentProjects, rememberProject;
 
 import bindbc.glfw;
@@ -53,7 +54,7 @@ import gui.export_glb : exportGlb, chooseSaveGlb, chooseSaveFile, GlbOptions;
 import gui.export_svg : exportSvg;
 import gui.lsp.bridge : DLspBridge, LspSnapshot;
 import gui.lsp.protocol : LspDiagnostic;
-import gui.viewport : Viewport, ShaderMode;
+import gui.viewport : Viewport, ShaderMode, defaultBase;
 import gui.script_host : ScriptHost, RunResult, PreparedPlugin;
 
 import dcad.shape : Shape;
@@ -433,30 +434,6 @@ private struct FileEntry
 
 /// Runs the first script compile off the UI thread so a loading modal can be
 /// drawn while ldc2 and the plugin entry point are busy.
-private final class ScriptLoadState
-{
-    ScriptHost host;
-    string source;
-    string pluginBase;
-    PreparedPlugin prepared;
-    string error;
-
-    this(ScriptHost host, string source, string pluginBase)
-    {
-        this.host = host;
-        this.source = source.idup;
-        this.pluginBase = pluginBase.idup;
-    }
-
-    void run()
-    {
-        try
-            prepared = host.prepare(source, pluginBase);
-        catch (Throwable e)
-            error = e.msg.idup;
-    }
-}
-
 private FileIcon fileIcon(string name)
 {
     switch (extension(name))
@@ -689,13 +666,11 @@ void main(string[] args)
                 auto chosen = chooseProjectParent();
                 immutable target = chosen is null
                     ? fallbackProjectRoot() : newProjectRoot(chosen);
-                immutable wantGit = chosen !is null && askInitGit();
                 try
                 {
                     project = Project.create(target, root);
-                    if (wantGit)
-                        if (auto err = initGitRepo(project.root))
-                            stderr.writeln(err);
+                    if (project.gitError.length)
+                        stderr.writeln(project.gitError);
                 }
                 catch (Exception e)
                     stderr.writeln("new project failed: ", e.msg);
@@ -895,6 +870,14 @@ void main(string[] args)
     mkdirRecurse(workDir);
 
     auto host = new ScriptHost(workDir, root, project.root);
+    auto jobs = new ScriptJobRunner(host);
+    double[string] lastRunSeconds;   // per file: how long its last run took
+    string lastRunKey;               // file|source-key of the last good run
+    bool autoFixPending;             // an agent turn is waiting for its run
+    double runDueAt = -1;            // debounced auto-run after opening a file
+    int autoFixAttempts;   // automatic repair rounds since the user's prompt
+    enum maxAutoFixAttempts = 2;
+
     auto viewport = new Viewport();
     scope(exit) viewport.dispose(); // context is still current at scope exit
 
@@ -942,6 +925,15 @@ void main(string[] args)
 
     void setGitLabelColor(string rel, bool isDir)
     {
+        // The project's state folder and the export folder are always drawn as
+        // ignored (both are in .gitignore), even in
+        // a folder that is not (yet) a git repository.
+        if (rel == ".dcad" || rel.startsWith(".dcad/") ||
+            rel == "out" || rel.startsWith("out/"))
+        {
+            dcad_gui_set_next_label_palette(1);
+            return;
+        }
         // Palette kinds are shared with the editor's syntax colours.
         final switch (gitMap.stateOf(rel, isDir))
         {
@@ -1495,7 +1487,10 @@ void main(string[] args)
         foreach (entry; dirEntries(absDir, SpanMode.shallow))
         {
             auto name = baseName(entry.name);
-            if (name.startsWith(".") || name == "build" || name == "vendor" ||
+            // `.dcad` (agent state, cache) is shown, greyed like an ignored
+            // folder; other dot-folders such as `.git` stay hidden.
+            if ((name.startsWith(".") && name != ".dcad") || name == "build" ||
+                name == "vendor" ||
                 name == "node_modules") continue;
             if (!entry.isDir && extension(name).length == 0) continue;
             entries ~= FileEntry(name, entry.name, entry.isDir);
@@ -1685,6 +1680,7 @@ void main(string[] args)
         {
             currentShape = result.shape;
             hasAnimation = host.hasAnimation;
+            dlog("run ok: %s hasAnimation=%s parts=%d", currentFile, hasAnimation, host.animPartCount());
             immutable count = host.animPartCount();
             if (hasAnimation)
             {
@@ -1695,6 +1691,7 @@ void main(string[] args)
                     if (p !is null) ptrs ~= p;
                 }
                 immutable tris = viewport.setParts(ptrs, deflection);
+                dlog("applied %s: %d parts, %d shapes meshed, %d triangles", currentFile, count, ptrs.length, tris);
                 float[4][] colors;
                 foreach (i; 0 .. count)
                 {
@@ -1702,7 +1699,7 @@ void main(string[] args)
                     if (host.animPartShape(i) is null) continue;
                     colors ~= materialColor(host.animPartMaterial(i), c)
                         ? [cast(float) c[0], cast(float) c[1], cast(float) c[2], 1f]
-                        : [0f, 0f, 0f, 0f];
+                        : defaultBase;
                 }
                 viewport.setPartColors(colors);
                 animTime = 0;
@@ -1714,6 +1711,14 @@ void main(string[] args)
             {
                 immutable tris = viewport.setShape(
                     cast(const(void)*)&currentShape.native(), deflection);
+                // An element file may declare its material (dcadMaterial());
+                // otherwise it gets the same default colour as any part.
+                double[3] mc;
+                viewport.setMeshColor(materialColor(host.scriptMaterial(), mc)
+                    ? [cast(float) mc[0], cast(float) mc[1],
+                       cast(float) mc[2], 1f]
+                    : defaultBase);
+                dlog("single shape %s material=\"%s\"", currentFile, host.scriptMaterial());
                 status = "OK - " ~ tris.to!string ~ " triangles";
             }
             dimElements = null;
@@ -1749,16 +1754,25 @@ void main(string[] args)
         }
     }
 
-    RunResult compileScript(string src)
+    /// Progress of the running job, 0..0.95, that only ever goes up. With a
+    /// known duration (the file's last run) it is elapsed / expected;
+    /// otherwise it eases towards 0.9 (1 - e^(-t/2.5)). Reaching the geometry
+    /// stage also lifts it to at least 0.35, so a switch never moves it back.
+    float runProgress(float elapsed, double expected, string stage)
     {
-        try
-            return host.runPrecompiled(
-                src, precompiledBase(root, projectRoot, currentFile));
-        catch (Exception e)
-            return RunResult(null, "script host failed: " ~ e.msg);
+        float f = expected > 0.3
+            ? elapsed / cast(float) expected
+            : 0.9f * (1.0f - exp(-elapsed / 2.5f));
+        if (stage == "Building geometry" && f < 0.35f) f = 0.35f;
+        return f > 0.95f ? 0.95f : f;
     }
 
-    void doRunScript()
+    /// Queue the open file on the worker thread. The window stays responsive:
+    /// the previous model remains on screen and a loading bar appears over the
+    /// preview when the run takes longer than a moment. `allowSkip` (used for
+    /// the automatic run after opening a file) skips the run when nothing
+    /// changed since the last successful one.
+    void startRun(bool allowSkip)
     {
         if (currentFile.endsWith(".svg"))
         {
@@ -1766,38 +1780,108 @@ void main(string[] args)
             return;
         }
         auto src = fromStringz(dcad_textedit_get_text(editor)).idup;
+        if (allowSkip && !jobs.busy)
+        {
+            host.refreshSources();
+            if (lastRunKey == currentFile ~ "|" ~ host.sourceCacheKey(src))
+            {
+                status = "Up to date";
+                return;
+            }
+        }
         debugPhase("run script " ~ currentFile);
-        scope(exit) debugPhaseEnd();
-        applyRunResult(compileScript(src));
+        g_projectLoading = true;       // menu actions wait for the worker
+        jobs.submit(src, precompiledBase(root, projectRoot, currentFile),
+                    currentFile);
     }
 
-    /// Compile the open project on a worker while a modal loading bar is drawn.
-    /// The GL context and ImGui stay on this thread; the worker only prepares a
-    /// plugin, and the main thread loads it and uploads the resulting mesh.
+    void doRunScript() { startRun(false); }
+
+    /// Agent turn finished: with the run result in, either hand an error back
+    /// to the agent (a couple of rounds) or ask the user for details.
+    void afterAgentRun()
+    {
+        if (lastError.length && autoFixAttempts < maxAutoFixAttempts)
+        {
+            ++autoFixAttempts;
+            enum limit = 3000;
+            immutable shown = lastError.length > limit
+                ? lastError[0 .. limit] ~ "\n[truncated]" : lastError;
+            immutable fixPrompt =
+                "After your last change, running " ~ currentFile
+                ~ " failed (automatic check "
+                ~ autoFixAttempts.to!string ~ "/"
+                ~ maxAutoFixAttempts.to!string ~ "). Fix the cause in "
+                ~ "the files you changed; read the failing source before "
+                ~ "editing, and make sure every value the error mentions "
+                ~ "is positive/valid.\n\nError:\n" ~ shown;
+            dlog("auto-fix round %d: %s", autoFixAttempts,
+                 lastError.length > 200 ? lastError[0 .. 200] : lastError);
+            if (agent.send(fixPrompt, currentFile))
+                status = "Agent repairing: " ~ autoFixAttempts.to!string
+                       ~ "/" ~ maxAutoFixAttempts.to!string;
+        }
+        else if (lastError.length)
+        {
+            // Automatic rounds are used up: stop looping and ask the user
+            // for the missing information instead of guessing again.
+            dlog("auto-fix gave up after %d rounds", autoFixAttempts);
+            agent.note("I could not make " ~ currentFile ~ " run after "
+                ~ autoFixAttempts.to!string ~ " automatic attempts. Last "
+                ~ "error:\n" ~ (lastError.length > 600
+                    ? lastError[0 .. 600] ~ "..." : lastError)
+                ~ "\n\nHelp me with details: which part or dimension "
+                ~ "looks wrong, what the joint should look like, or "
+                ~ "paste more of the error. Then send your next prompt.");
+            autoFixAttempts = 0;
+        }
+        else
+            autoFixAttempts = 0;
+    }
+
+    /// Frame hook: take a finished run from the worker and show it.
+    void pollRunResult()
+    {
+        JobDone done;
+        if (!jobs.poll(done)) return;
+        g_projectLoading = false;
+        debugPhaseEnd();
+        lastRunSeconds[done.file] = done.seconds;
+        dlog("run finished: %s in %.2f s (%s)", done.file, done.seconds,
+             done.result.ok() ? "ok" : "error");
+        applyRunResult(done.result);
+        lastRunKey = done.result.ok() ? done.file ~ "|" ~ done.key : null;
+        lastFrameTime = glfwGetTime();
+        if (autoFixPending)
+        {
+            autoFixPending = false;
+            afterAgentRun();
+        }
+    }
+
+    /// Modal variant for startup and project switches: draws the "Loading
+    /// project" panel until the worker has finished, then applies the result.
     void runWithLoading()
     {
-        // Menu callbacks use the same script host; ignore them until the
-        // worker has handed its plugin back to this thread.
         g_projectLoading = true;
         scope(exit) g_projectLoading = false;
         auto src = fromStringz(dcad_textedit_get_text(editor)).idup;
-        auto loaderState = new ScriptLoadState(
-            host, src, precompiledBase(root, projectRoot, currentFile));
-        auto loader = new Thread(&loaderState.run);
-        loader.start();
-        scope (exit) if (loader.isRunning) loader.join(false);
+        jobs.submit(src, precompiledBase(root, projectRoot, currentFile),
+                    currentFile);
 
         immutable started = glfwGetTime();
         enum int loadingFlags = windowFlagsNoTitleBar | windowFlagsNoResize |
                                 windowFlagsNoMove | windowFlagsNoSavedSettings |
                                 windowFlagsNoDocking;
-        while (loader.isRunning)
+        JobDone done;
+        while (!jobs.poll(done))
         {
             dcad_native_menu_poll();
             glfwPollEvents();
+            debugHeartbeat();
             refreshUiScale(window);
             if (glfwWindowShouldClose(window))
-                break;
+                return;
 
             // Only the modal is drawn in this nested loop, so paint a stable
             // backdrop instead of relying on undefined swapped-buffer contents.
@@ -1821,9 +1905,10 @@ void main(string[] args)
                 dcad_gui_text(label.toStringz);
                 dcad_gui_spacing();
                 immutable elapsed = cast(float)(glfwGetTime() - started);
-                immutable fraction = 0.5f - 0.45f * cos(elapsed * 3.0f);
+                immutable fraction = runProgress(
+                    elapsed, lastRunSeconds.get(currentFile, 0.0), jobs.stage());
                 dcad_gui_progress_bar_follow(fraction, -1f, px(22),
-                                      "Compiling sources".toStringz);
+                                      (jobs.stage() ~ "...").toStringz);
                 dcad_gui_spacing();
                 dcad_gui_text_wrapped(
                     "Preparing the script and 3D preview.".toStringz);
@@ -1834,22 +1919,23 @@ void main(string[] args)
             glfwSwapBuffers(window);
             Thread.sleep(dur!"msecs"(8));
         }
-        loader.join();
-        if (loaderState.error.length)
-            applyRunResult(RunResult(null,
-                                     "script host failed: " ~ loaderState.error));
-        else
-        {
-            try
-            {
-                debugPhase("loading plugin for " ~ currentFile);
-                scope(exit) debugPhaseEnd();
-                applyRunResult(host.runPrepared(loaderState.prepared, src));
-            }
-            catch (Exception e)
-                applyRunResult(RunResult(null, "script host failed: " ~ e.msg));
-        }
+        lastRunSeconds[done.file] = done.seconds;
+        applyRunResult(done.result);
+        lastRunKey = done.result.ok() ? done.file ~ "|" ~ done.key : null;
         lastFrameTime = glfwGetTime();
+    }
+
+    // Dock / Cmd+Tab icon. A packaged .app gets it from Info.plist; this
+    // covers runs from a source checkout (`mise run app`).
+    version (OSX)
+    {
+        foreach (candidate; [buildPath(root, "assets", "dcad-icon.png"),
+                             buildPath(root, "gui", "assets", "dcad-icon.png")])
+            if (exists(candidate))
+            {
+                dcad_set_app_icon(candidate.toStringz);
+                break;
+            }
     }
 
     // Initial run so the viewport is not empty on startup. The loading modal
@@ -1875,7 +1961,6 @@ void main(string[] args)
     void createNewProject()
     {
         auto chosen = chooseProjectParent();
-        immutable wantGit = chosen !is null && askInitGit();
         immutable usedFallback = chosen is null;
         immutable target = usedFallback
             ? fallbackProjectRoot() : newProjectRoot(chosen);
@@ -1883,9 +1968,10 @@ void main(string[] args)
         try
         {
             auto created = Project.create(target, root);
-            immutable gitErr = wantGit ? initGitRepo(created.root) : null;
             destroy(host);
             host = new ScriptHost(workDir, root, created.root);
+            jobs.setHost(host);
+            lastRunKey = null;
             project = created;
             projectRoot = created.root;
             currentFile = created.entry;
@@ -1902,8 +1988,8 @@ void main(string[] args)
             runWithLoading();
             status = "Created " ~ created.root
                    ~ (usedFallback ? " (folder picker unavailable)" : "")
-                   ~ (wantGit && gitErr is null ? " (git repo on main)" : "")
-                   ~ (gitErr !is null ? " (" ~ gitErr ~ ")" : "");
+                   ~ (created.gitError.length
+                        ? " (" ~ created.gitError ~ ")" : " (git repo on main)");
         }
         catch (Exception e)
             status = "New project failed: " ~ e.msg;
@@ -1955,16 +2041,33 @@ void main(string[] args)
     dcad_set_export_callback(&dcad_export_menu_callback);
 
     bool agentWasBusy;
-    int autoFixAttempts;   // automatic repair rounds since the user's prompt
-    enum maxAutoFixAttempts = 2;
+
+    // Debug aid: DCAD_DEBUG_OPEN="a.d,dir/b.d" opens those files 6 s apart, as
+    // if clicked in the Explorer, so UI stalls can be reproduced hands-free.
+    string[] scriptedOpens;
+    {
+        immutable spec = environment.get("DCAD_DEBUG_OPEN", "");
+        if (spec.length) scriptedOpens = spec.split(",");
+    }
+    double nextScriptedOpen = glfwGetTime() + 8.0;
 
     // --- Main loop --------------------------------------------------------
     while (glfwWindowShouldClose(window) == 0)
     {
+        pollRunResult();
+        if (scriptedOpens.length && glfwGetTime() >= nextScriptedOpen)
+        {
+            immutable key = scriptedOpens[0];
+            scriptedOpens = scriptedOpens[1 .. $];
+            nextScriptedOpen = glfwGetTime() + 6.0;
+            dlog("scripted open: %s", key);
+            openProjectFile(key, buildPath(projectRoot, key));
+        }
         // X11 needs to drain events for the menu bar's own windows before
         // GLFW polls; other platforms make this a no-op.
         dcad_native_menu_poll();
         glfwPollEvents();
+        debugHeartbeat();
         // Moving the window to a monitor with a different DPI changes the
         // framebuffer ratio; rebuild fonts and layout when that happens.
         refreshUiScale(window);
@@ -2031,48 +2134,8 @@ void main(string[] args)
                     lsp.changeDocument(currentFile, refreshed);
                 }
             }
-            runWithLoading();
-
-            // The turn left the project failing: hand the compiler/runtime
-            // error back to the agent so it repairs its own change, a few
-            // rounds at most. When it finally compiles (or the rounds run
-            // out) the motion file stays open, relaunched, as the last step.
-            if (lastError.length && autoFixAttempts < maxAutoFixAttempts)
-            {
-                ++autoFixAttempts;
-                enum limit = 3000;
-                immutable shown = lastError.length > limit
-                    ? lastError[0 .. limit] ~ "\n[truncated]" : lastError;
-                immutable fixPrompt =
-                    "After your last change, running " ~ currentFile
-                    ~ " failed (automatic check "
-                    ~ autoFixAttempts.to!string ~ "/"
-                    ~ maxAutoFixAttempts.to!string ~ "). Fix the cause in "
-                    ~ "the files you changed; read the failing source before "
-                    ~ "editing, and make sure every value the error mentions "
-                    ~ "is positive/valid.\n\nError:\n" ~ shown;
-                dlog("auto-fix round %d: %s", autoFixAttempts,
-                     lastError.length > 200 ? lastError[0 .. 200] : lastError);
-                if (agent.send(fixPrompt, currentFile))
-                    status = "Agent repairing: " ~ autoFixAttempts.to!string
-                           ~ "/" ~ maxAutoFixAttempts.to!string;
-            }
-            else if (lastError.length)
-            {
-                // Automatic rounds are used up: stop looping and ask the user
-                // for the missing information instead of guessing again.
-                dlog("auto-fix gave up after %d rounds", autoFixAttempts);
-                agent.note("I could not make " ~ currentFile ~ " run after "
-                    ~ autoFixAttempts.to!string ~ " automatic attempts. Last "
-                    ~ "error:\n" ~ (lastError.length > 600
-                        ? lastError[0 .. 600] ~ "..." : lastError)
-                    ~ "\n\nHelp me with details: which part or dimension "
-                    ~ "looks wrong, what the joint should look like, or "
-                    ~ "paste more of the error. Then send your next prompt.");
-                autoFixAttempts = 0;
-            }
-            else
-                autoFixAttempts = 0;
+            autoFixPending = true;
+            startRun(false);
         }
         if (agentWasBusy && !agentBusyNow)
             dlog("agent idle (patch staged: %s)", agent.hasPatch);
@@ -2091,7 +2154,10 @@ void main(string[] args)
         // Fixed 3/5 - 2/5 split of the space left after the sidebar: nothing
         // can be dragged or resized, and the preview never gets squeezed out.
         immutable availableW = vw - sidebarWidth;
-        immutable editorW = availableW * editorShare;
+        // An SVG selected in the Explorer is shown alone, full width: the
+        // code pane is hidden while the rendered preview is up.
+        immutable svgFull = showSvg && svgTex !is null;
+        immutable editorW = svgFull ? 0f : availableW * editorShare;
         immutable viewportW = availableW - editorW;
         int hoveredPart = -1;
         bool uiCaptured;
@@ -2152,7 +2218,7 @@ void main(string[] args)
 
         dcad_gui_set_next_window_pos(sidebarWidth, 0, condAlways);
         dcad_gui_set_next_window_size(editorW, vh, condAlways);
-        if (dcad_gui_begin("Script", fixedPaneFlags))
+        if (!svgFull && dcad_gui_begin("Script", fixedPaneFlags))
         {
             // Two fixed views share this pane. Neither tab can be dragged,
             // reordered or closed, so the pane split itself stays fixed.
@@ -2872,14 +2938,26 @@ void main(string[] args)
                 dcad_gui_text_colored(hint.toStringz, 0.40f, 0.40f, 0.40f, 1);
             }
         }
-        dcad_gui_end();
+        if (!svgFull) dcad_gui_end();
 
         // Run after the editor frame so text is up to date.
-        if ((doRun && !suppressRun) || runAfterOpen || playFromAgentTab)
+        if ((doRun && !suppressRun) || playFromAgentTab)
         {
             runAfterOpen = false;
+            runDueAt = -1;
             playFromAgentTab = false;
-            doRunScript();
+            startRun(false);
+        }
+        else if (runAfterOpen)
+        {
+            // Debounced: clicking through several files only runs the last.
+            runAfterOpen = false;
+            runDueAt = glfwGetTime() + 0.2;
+        }
+        if (runDueAt > 0 && glfwGetTime() >= runDueAt)
+        {
+            runDueAt = -1;
+            startRun(true);
         }
 
         // ---------------- Viewport pane ----------------
@@ -3040,7 +3118,7 @@ void main(string[] args)
             // Advance the animation. Only a translation uniform is uploaded;
             // the OCCT meshes stay static for the whole playback.
             immutable now = glfwGetTime();
-            if (hasAnimation)
+            if (hasAnimation && !jobs.busy)
             {
                 immutable cycle = cycleSeconds();
                 if (animPlaying)
@@ -3070,6 +3148,25 @@ void main(string[] args)
                 dcad_gui_overlay_text(lx, ly, label.text.toStringz,
                                       label.color[0], label.color[1],
                                       label.color[2], 1);
+            }
+
+            // A run that takes longer than a moment shows a loading bar over
+            // the preview (the previous model stays visible underneath). The
+            // bar fills against how long this file took last time.
+            if (jobs.busy && jobs.elapsed() > 0.25)
+            {
+                immutable el = cast(float) jobs.elapsed();
+                immutable expected = lastRunSeconds.get(jobs.file(), 0.0);
+                immutable fraction = runProgress(el, expected, jobs.stage());
+                immutable barW = px(280);
+                immutable barX = (ix0 + ix1) / 2 - barW / 2;
+                immutable barY = (iy0 + iy1) / 2;
+                dcad_gui_set_cursor_screen_pos(barX, barY - px(26));
+                dcad_gui_text(("Running " ~ baseName(jobs.file()) ~ " - "
+                               ~ jobs.stage()).toStringz);
+                dcad_gui_set_cursor_screen_pos(barX, barY);
+                dcad_gui_progress_bar_follow(fraction, barW, px(18),
+                    format("%.1f s", el).toStringz);
             }
 
             if ((showDims || hoverDimPart >= 0) && dimElements.length)
