@@ -33,9 +33,9 @@ bool materialColor(string name, out double[3] rgb)
         case "bitumen": case "damp-proof": case "dpc": case "membrane":
             rgb = [0.12, 0.12, 0.13]; return true;
         case "wood": case "timber": case "douglas":
-            // Same colour as the viewport's default surface (viewport.d
-            // defaultBase), so unspecified and "wood" parts look alike.
-            rgb = [0.972, 0.812, 0.580]; return true;
+            // The wood shader's own base colour (#e9c28c, pastelled), which is
+            // also what the GLB export bakes in.
+            rgb = [0.9223, 0.7847, 0.5941]; return true;
         case "pine": case "light-wood":
             rgb = [0.91, 0.76, 0.55]; return true;
         case "steel": case "metal":

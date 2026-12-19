@@ -38,7 +38,7 @@ import gui.agent_commands : parseAgentCommand, agentCommandArgs,
                             agentCommandHelp, agentModelPickerMove;
 import gui.agentcore.native_transport : AgentNativeTransport;
 import gui.platform : processId, nativeHandles, resourceRoot;
-import gui.debuglog : initDebug, dlog, debugState, debugPhase, debugPhaseEnd, debugHeartbeat;
+import gui.debuglog : handleCrashReportArg, initDebug, dlog, debugState, debugPhase, debugPhaseEnd, debugHeartbeat;
 import gui.project : Project, ProjectChoice, askProjectChoice,
                      chooseExistingProject, chooseProjectParent,
                      fallbackProjectRoot, newProjectRoot;
@@ -54,7 +54,7 @@ import gui.export_glb : exportGlb, chooseSaveGlb, chooseSaveFile, GlbOptions;
 import gui.export_svg : exportSvg;
 import gui.lsp.bridge : DLspBridge, LspSnapshot;
 import gui.lsp.protocol : LspDiagnostic;
-import gui.viewport : Viewport, ShaderMode, defaultBase;
+import gui.viewport : Viewport, ShaderMode, noMaterial;
 import gui.script_host : ScriptHost, RunResult, PreparedPlugin;
 
 import dcad.shape : Shape;
@@ -494,6 +494,8 @@ void main(string[] args)
 {
     // All runtime files live beside the released binary. In a source checkout
     // the repository root is found instead, so `dub run :gui` keeps working.
+    // The crash handler's helper: print a saved report, demangled, and exit.
+    if (handleCrashReportArg(args)) return;
     args = initDebug(args);
     immutable root = resourceRoot();
     dcad_gui_set_resource_root(root.toStringz);
@@ -1699,7 +1701,7 @@ void main(string[] args)
                     if (host.animPartShape(i) is null) continue;
                     colors ~= materialColor(host.animPartMaterial(i), c)
                         ? [cast(float) c[0], cast(float) c[1], cast(float) c[2], 1f]
-                        : defaultBase;
+                        : noMaterial;
                 }
                 viewport.setPartColors(colors);
                 animTime = 0;
@@ -1712,12 +1714,12 @@ void main(string[] args)
                 immutable tris = viewport.setShape(
                     cast(const(void)*)&currentShape.native(), deflection);
                 // An element file may declare its material (dcadMaterial());
-                // otherwise it gets the same default colour as any part.
+                // otherwise it gets the active shader's colour, like any part.
                 double[3] mc;
                 viewport.setMeshColor(materialColor(host.scriptMaterial(), mc)
                     ? [cast(float) mc[0], cast(float) mc[1],
                        cast(float) mc[2], 1f]
-                    : defaultBase);
+                    : noMaterial);
                 dlog("single shape %s material=\"%s\"", currentFile, host.scriptMaterial());
                 status = "OK - " ~ tris.to!string ~ " triangles";
             }

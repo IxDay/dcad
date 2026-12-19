@@ -368,7 +368,7 @@ private enum moduleDecl = ctRegex!`(?m)^\s*module\s+[\w.]+\s*;`;
 
 // Bump this whenever the generated wrapper ABI or compile flags change. It is
 // part of the key for plugins precompiled at release-build time.
-private enum string pluginCacheVersion = "dcad-plugin-key-v4";
+private enum string pluginCacheVersion = "dcad-plugin-key-v5";
 
 private void hashByte(ref ulong hash, ubyte b)
 {
@@ -717,7 +717,14 @@ public:
     /// it (or until a failed load deletes it).
     PreparedPlugin compile(string source)
     {
-        immutable stem = "script_" ~ nextScriptGeneration().to!string;
+        // The module/symbol names of a plugin must be unique to its content.
+        // Template instances and other weak symbols are coalesced by the
+        // dynamic loader across every image in the process; with a persistent
+        // cache, two different plugins from different sessions both named
+        // `script_1` made one plugin call into another's functions and
+        // globals (a crash in captureAnimation). A content key cannot clash
+        // unless the code is identical.
+        immutable stem = "script_" ~ sourceCacheKey(source);
         immutable srcPath = buildPath(workDir, stem ~ ".d");
         immutable dylibPath = buildPath(workDir, stem ~ sharedLibraryExtension());
         immutable objPath = buildPath(workDir, stem ~ ".o");

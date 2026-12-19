@@ -142,6 +142,7 @@ public:
 private:
     void workerMain()
     {
+        Thread.getThis.name = "script-worker";
         while (true)
         {
             Request req;
