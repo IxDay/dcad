@@ -66,6 +66,8 @@ string agentCommandHelp()
     return "Agent commands\n"
          ~ "/commands, /help     show this list\n"
          ~ "/new, /clear         start a fresh conversation\n"
+         ~ "/compact            shrink the context (drops reasoning, old tool output)\n"
+         ~ "/context            show how big the context is\n"
          ~ "/stop                interrupt the running turn (Esc)\n"
          ~ "/diff                show or hide the staged diff\n"
          ~ "/keep                keep staged edits\n"

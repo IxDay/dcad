@@ -15,6 +15,7 @@ import std.stdio : stderr, writeln;
 import std.file : getcwd, rmdirRecurse, mkdirRecurse, exists, readText, write, dirEntries,
                   SpanMode, isDir, tempDir, remove, rename;
 import std.path : absolutePath, buildPath, baseName, dirName, extension, relativePath;
+import std.uni : toLower;
 import std.string : toStringz, fromStringz, format, splitLines, startsWith,
                     endsWith, indexOf, lastIndexOf, strip, stripRight;
 import std.algorithm.sorting : sort;
@@ -29,7 +30,7 @@ import core.time : dur;
 import gui.agent : AgentBridge, AgentRole, PromptHistory, agentModelName,
                    agentToolSentence,
                    defaultAgentBaseURL, freeAgentModelHelp, freeAgentModelIndex,
-                   freeAgentModels, isFreeAgentModel;
+                   freeAgentModels, isFreeAgentModel, formatTokens;
 import gui.agent_commands : parseAgentCommand, agentCommandArgs,
                             agentCommandHelp, agentModelPickerMove;
 import gui.agentcore.native_transport : AgentNativeTransport;
@@ -938,6 +939,56 @@ void main(string[] args)
     /// Tool steps the user opened to see their exact input and output.
     bool[size_t] agentOpenSteps;
 
+    // Transcript search (Ctrl+F / Cmd+F on the Agent tab). Hits are message
+    // indices; the current one is scrolled to and drawn in a stronger colour.
+    bool agentSearchOpen;
+    bool agentSearchFocus;
+    char[256] agentSearchBuf;
+    string agentSearchQuery;
+    size_t[] agentSearchHits;
+    bool[size_t] agentSearchHitSet;
+    int agentSearchCur = -1;
+    long agentSearchJump = -1;      // message to scroll to on the next draw
+    ulong agentSearchSeenRevision = ulong.max;
+
+    void agentSearchGoto()
+    {
+        if (agentSearchCur < 0 || agentSearchCur >= cast(int) agentSearchHits.length)
+            return;
+        immutable at = agentSearchHits[agentSearchCur];
+        agentSearchJump = cast(long) at;
+        // Make the hit visible: open its tool step and unfold long bodies.
+        agentOpenSteps[at * 1024] = true;
+        agentExpandedMsgs[at] = true;
+    }
+
+    void agentSearchRefresh(bool newQuery)
+    {
+        agentSearchHits = null;
+        agentSearchHitSet = null;
+        immutable q = agentSearchQuery.toLower;
+        if (q.length)
+            foreach (i, m; agent.messages)
+            {
+                if (m.reasoning || m.key.indexOf("reasoning:") >= 0) continue;
+                if ((m.text ~ "\n" ~ m.detail ~ "\n" ~ m.output)
+                        .toLower.indexOf(q) >= 0)
+                {
+                    agentSearchHits ~= i;
+                    agentSearchHitSet[i] = true;
+                }
+            }
+        agentSearchSeenRevision = agent.revision;
+        if (newQuery)
+            agentSearchCur = cast(int) agentSearchHits.length - 1; // newest
+        else if (agentSearchCur >= cast(int) agentSearchHits.length)
+            agentSearchCur = cast(int) agentSearchHits.length - 1;
+        if (newQuery && agentSearchCur >= 0)
+            agentSearchGoto();
+    }
+
+
+
     int currentTab;
     ulong agentRevision = agent.revision;
     bool suppressRun;
@@ -1030,6 +1081,19 @@ void main(string[] args)
                 if (agent.busy) agent.note("Stop the current turn first");
                 else { agent.newSession(); agentExpandedMsgs.clear(); agentOpenSteps.clear(); }
                 break;
+            case "compact":
+                agent.compact();
+                break;
+            case "context":
+            {
+                immutable info = agent.contextInfo();
+                agent.note("Context: ~" ~ formatTokens(info.tokens)
+                    ~ " tokens, " ~ (info.bytes / 1024).to!string ~ " KB, "
+                    ~ info.messages.to!string ~ " messages ("
+                    ~ (info.reasoningBytes / 1024).to!string
+                    ~ " KB of it reasoning). /compact shrinks it.");
+                break;
+            }
             case "diff":
                 if (!agent.hasPatch) agent.note("No staged change");
                 else
@@ -1556,6 +1620,7 @@ void main(string[] args)
     bool hasAnimation;
     bool showDims;                // "Dimensions" overlay toggle
     Element[] dimElements;        // element boxes at rest, for the overlay
+    int hoverDimPart = -1;        // part hovered in the list last frame
     double[] poseOffsets;         // current per-part offsets (3 per part)
     bool animPlaying;
     double animTime;              // seconds into the current cycle
@@ -2182,6 +2247,89 @@ void main(string[] args)
                     agentScrollPending = true;
                 }
 
+                // Context size: what every request carries. Turns amber and
+                // red as it grows; /compact shrinks it.
+                {
+                    immutable info = agent.contextInfo();
+                    immutable big = info.tokens >= 80_000;
+                    immutable mid = info.tokens >= 40_000;
+                    dcad_gui_align_text_to_frame_padding();
+                    dcad_gui_text_colored(
+                        ("Context ~" ~ formatTokens(info.tokens) ~ " tokens, "
+                         ~ info.messages.to!string ~ " msgs"
+                         ~ (mid ? "  -  /compact to shrink" : "")).toStringz,
+                        big ? 0.80f : mid ? 0.75f : 0.40f,
+                        big ? 0.25f : mid ? 0.55f : 0.40f,
+                        big ? 0.20f : mid ? 0.15f : 0.40f, 1);
+                }
+
+                // Find in transcript: Ctrl+F (Cmd+F on macOS). Enter goes to
+                // the next (newer) hit, Shift+Enter to the previous, Esc closes.
+                if (dcad_gui_key_chord_pressed(modCtrl | keyF) != 0)
+                {
+                    agentSearchOpen = true;
+                    agentSearchFocus = true;
+                }
+                if (agentSearchOpen)
+                {
+                    dcad_gui_align_text_to_frame_padding();
+                    dcad_gui_text("Find:");
+                    dcad_gui_same_line();
+                    if (agentSearchFocus)
+                    {
+                        dcad_gui_set_keyboard_focus_here();
+                        agentSearchFocus = false;
+                    }
+                    immutable entered = dcad_gui_input_text_enter(
+                        "##agent-search", agentSearchBuf.ptr,
+                        cast(int) agentSearchBuf.length, px(240)) != 0;
+                    immutable typed = fromStringz(agentSearchBuf.ptr).idup;
+                    if (typed != agentSearchQuery)
+                    {
+                        agentSearchQuery = typed;
+                        agentSearchRefresh(true);
+                    }
+                    else if (agent.revision != agentSearchSeenRevision)
+                        agentSearchRefresh(false);
+
+                    immutable hitCount = cast(int) agentSearchHits.length;
+                    void step(int delta)
+                    {
+                        if (hitCount == 0) return;
+                        agentSearchCur = (agentSearchCur + delta + hitCount)
+                                         % hitCount;
+                        agentSearchGoto();
+                    }
+                    if (entered)
+                    {
+                        step(dcad_gui_key_chord_pressed(modShift | keyEnter) != 0
+                             ? -1 : 1);
+                        agentSearchFocus = true;
+                    }
+                    dcad_gui_same_line();
+                    immutable label = agentSearchQuery.length == 0 ? ""
+                        : hitCount == 0 ? "no match"
+                        : (agentSearchCur + 1).to!string ~ "/" ~ hitCount.to!string;
+                    dcad_gui_align_text_to_frame_padding();
+                    dcad_gui_text_colored(label.toStringz, 0.40f, 0.40f, 0.40f, 1);
+                    dcad_gui_same_line();
+                    if (dcad_gui_button("prev##agent-search-prev")) step(-1);
+                    dcad_gui_same_line();
+                    if (dcad_gui_button("next##agent-search-next")) step(1);
+                    dcad_gui_same_line();
+                    if (dcad_gui_button("close##agent-search-close") ||
+                        dcad_gui_is_key_pressed(keyEscape) != 0)
+                    {
+                        agentSearchOpen = false;
+                        agentSearchHits = null;
+                        agentSearchHitSet = null;
+                        agentSearchCur = -1;
+                        agentSearchQuery = null;
+                        agentSearchBuf[] = '\0';
+                        agentPromptFocus = true;
+                    }
+                }
+
                 // Activity strip: a compact count of what the current turn has
                 // done plus one sentence for the newest action. It sits above
                 // the transcript so the work stays visible while the log
@@ -2285,6 +2433,7 @@ void main(string[] args)
                     // streaming. Its full text stays hidden; the live block
                     // shows opencode's spinner, shimmering heading and a short
                     // tail of the most recent lines.
+                    bool searchScrolled;
                     size_t liveReasoning = size_t.max;
                     foreach (index, msg; agent.messages)
                         if (msg.reasoning || msg.key.indexOf("reasoning:") >= 0)
@@ -2378,6 +2527,23 @@ void main(string[] args)
 
                         immutable isReasoning = msg.reasoning ||
                             msg.key.indexOf("reasoning:") >= 0;
+
+                        // Search hits: amber text, the current one orange.
+                        if (agentSearchOpen && index in agentSearchHitSet)
+                        {
+                            immutable current = agentSearchCur >= 0 &&
+                                agentSearchHits[agentSearchCur] == index;
+                            r = current ? 0.90f : 0.72f;
+                            g = current ? 0.40f : 0.52f;
+                            b = current ? 0.00f : 0.08f;
+                        }
+                        if (cast(long) index == agentSearchJump)
+                        {
+                            // Scrolls to the item drawn just before this one.
+                            dcad_gui_set_scroll_here_y(0.15f);
+                            agentSearchJump = -1;
+                            searchScrolled = true;
+                        }
                         immutable liveNow = isReasoning && agent.busy &&
                             index == liveReasoning &&
                             index + 1 == agent.messages.length;
@@ -2507,7 +2673,8 @@ void main(string[] args)
                             dcad_gui_spacing();
                         }
                     }
-                    if (agent.revision != agentRevision || agentScrollPending)
+                    if (!searchScrolled &&
+                        (agent.revision != agentRevision || agentScrollPending))
                     {
                         dcad_gui_set_scroll_here_y(1.0f);
                         agentRevision = agent.revision;
@@ -2838,7 +3005,7 @@ void main(string[] args)
                                       label.color[2], 1);
             }
 
-            if (showDims && dimElements.length)
+            if ((showDims || hoverDimPart >= 0) && dimElements.length)
             {
                 // Boxes follow the animation: add the part's current offset.
                 Element[] posed;
@@ -2887,6 +3054,8 @@ void main(string[] args)
                                           (ay + by) / 2 - px(8),
                                           label.toStringz, r, g, bl, 1);
                 }
+                if (showDims)
+                {
                 // Gaps between elements (blue).
                 foreach (gap; gapsBetween(posed))
                     dimLine(gap.from, gap.to, formatMm(gap.distance),
@@ -2914,6 +3083,35 @@ void main(string[] args)
                         formatMm(size(all, 1)), 0.75f, 0.15f, 0.15f);
                 dimLine([all[0], all[1], all[2]], [all[0], all[1], all[5]],
                         formatMm(size(all, 2)), 0.75f, 0.15f, 0.15f);
+                }
+
+                // Hovering a part in the list shows all of its dimensions,
+                // even with the Dimensions overlay off: its three sizes
+                // (orange) and the clear gaps to its neighbours (blue).
+                if (hoverDimPart >= 0 && hoverDimPart < cast(int) posed.length)
+                {
+                    immutable hp = cast(size_t) hoverDimPart;
+                    immutable bx = posed[hp].box;
+                    if (!showDims)
+                        foreach (gap; gapsBetween(posed))
+                            if (gap.a == hp || gap.b == hp)
+                                dimLine(gap.from, gap.to, formatMm(gap.distance),
+                                        0.0f, 0.40f, 0.80f);
+                    dimLine([bx[0], bx[1], bx[2]], [bx[3], bx[1], bx[2]],
+                            formatMm(size(bx, 0)), 0.90f, 0.45f, 0.0f);
+                    dimLine([bx[3], bx[1], bx[2]], [bx[3], bx[4], bx[2]],
+                            formatMm(size(bx, 1)), 0.90f, 0.45f, 0.0f);
+                    dimLine([bx[0], bx[1], bx[2]], [bx[0], bx[1], bx[5]],
+                            formatMm(size(bx, 2)), 0.90f, 0.45f, 0.0f);
+                    float tx, ty;
+                    if (toScreen([(bx[0] + bx[3]) / 2, (bx[1] + bx[4]) / 2,
+                                  bx[5]], tx, ty))
+                        dcad_gui_overlay_text(tx - px(40), ty - px(22),
+                            (posed[hp].name ~ ": " ~ formatMm(size(bx, 0))
+                             ~ " x " ~ formatMm(size(bx, 1)) ~ " x "
+                             ~ formatMm(size(bx, 2))).toStringz,
+                            0.90f, 0.45f, 0.0f, 1);
+                }
             }
 
             // Parts list: a transparent overlay on the render, with no pane,
@@ -2969,6 +3167,7 @@ void main(string[] args)
                 }
             }
             viewport.setHighlightPart(hoveredPart);
+            hoverDimPart = hoveredPart;
         }
         dcad_gui_end();
 

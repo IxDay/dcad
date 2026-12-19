@@ -325,6 +325,7 @@ extern "C" void dcad_gui_apply_light_theme(void)
     s.ScrollbarRounding = 2.0f;
     s.GrabRounding = 2.0f;
     s.TabRounding = 2.0f;
+    s.TabBarOverlineSize = 3.0f;
 
     s.WindowPadding = ImVec2(10, 8);
     s.FramePadding = ImVec2(8, 4);
@@ -374,10 +375,10 @@ extern "C" void dcad_gui_apply_light_theme(void)
     c[ImGuiCol_ResizeGripActive]       = broc(0x585858);
     c[ImGuiCol_Tab]                    = broc(0xe8e8e8);
     c[ImGuiCol_TabHovered]             = broc(0xd8d8d8);
-    c[ImGuiCol_TabSelected]            = broc(0xf8f8f8);
+    c[ImGuiCol_TabSelected]            = broc(0x7cafc2, 0.75f);
     c[ImGuiCol_TabSelectedOverline]    = broc(0x7cafc2);
     c[ImGuiCol_TabDimmed]              = broc(0xf0f0f0);
-    c[ImGuiCol_TabDimmedSelected]      = broc(0xe8e8e8);
+    c[ImGuiCol_TabDimmedSelected]      = broc(0x7cafc2, 0.45f);
     c[ImGuiCol_DockingPreview]         = broc(0x7cafc2, 0.4f);
     c[ImGuiCol_DockingEmptyBg]         = broc(0xf8f8f8);
     c[ImGuiCol_TableHeaderBg]          = broc(0xe8e8e8);
@@ -418,6 +419,7 @@ extern "C" void dcad_gui_apply_zed_theme(void)
     s.ScrollbarRounding = 5.0f;
     s.GrabRounding = 4.0f;
     s.TabRounding = 5.0f;
+    s.TabBarOverlineSize = 3.0f;
 
     s.WindowPadding = ImVec2(10, 8);
     s.FramePadding = ImVec2(8, 5);
@@ -466,10 +468,10 @@ extern "C" void dcad_gui_apply_zed_theme(void)
     c[ImGuiCol_ResizeGripActive]       = broc(0xa5b2ff);
     c[ImGuiCol_Tab]                    = broc(0x25292d);
     c[ImGuiCol_TabHovered]             = broc(0x353d45);
-    c[ImGuiCol_TabSelected]            = broc(0x343b42);
+    c[ImGuiCol_TabSelected]            = broc(0x8b9bff, 0.45f);
     c[ImGuiCol_TabSelectedOverline]    = broc(0x8b9bff);
     c[ImGuiCol_TabDimmed]              = broc(0x202325);
-    c[ImGuiCol_TabDimmedSelected]      = broc(0x2b3137);
+    c[ImGuiCol_TabDimmedSelected]      = broc(0x8b9bff, 0.25f);
     c[ImGuiCol_DockingPreview]         = broc(0x8b9bff, 0.5f);
     c[ImGuiCol_DockingEmptyBg]         = broc(0x1b1d1f);
     c[ImGuiCol_TableHeaderBg]          = broc(0x25292d);

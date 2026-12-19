@@ -21,7 +21,9 @@ public import gui.agentcore.history : AgentHistoryEntry, appendAgentHistory,
                                 readAgentHistory, writeAgentHistorySnapshot;
 public import gui.agentcore.conversation : agentConversationSessions,
                                 latestAgentConversationSession,
-                                readAgentConversation, writeAgentConversation;
+                                readAgentConversation, writeAgentConversation,
+                                compactConversation, contextStats, ContextStats,
+                                formatTokens;
 public import gui.agentcore.llm : AgentChatMessage, AgentCompletionChunk,
                                 AgentModelInfo, agentModelName, bigPickleModel,
                                 chatCompletionsURL, freeAgentModelHelp,
@@ -54,6 +56,7 @@ public import gui.agentcore.schema : AgentFinishReason, AgentModelRef,
                                 normalizeFinishReason, parseAgentSessionInfo,
                                 parseAgentPromptInput;
 
+import gui.agentcore.runner : agentSystemPrompt;
 import gui.debuglog : dlog, debugState;
 import gui.agentcore.paths : agentAppCacheDir, agentHistoryPath;
 import gui.agentcore.credentials : AgentCredentials;
@@ -1203,6 +1206,44 @@ final class AgentBridge
     /// Start a fresh conversation without deleting any recorded session. An
     /// empty conversation file becomes the newest one, so reopening the
     /// project starts here rather than resuming the previous chat.
+    /// Context the next request will carry: conversation plus system prompt.
+    /// Cached because the UI asks every frame.
+    ContextStats contextInfo()
+    {
+        immutable key = conversation.length * 31
+                      + (conversation.length ? conversation[$ - 1].content.length : 0)
+                      + cast(size_t) conversation.ptr;
+        if (!contextCached || key != contextKey)
+        {
+            contextKey = key;
+            contextCached = true;
+            context = contextStats(conversation,
+                                   agentSystemPrompt(projectRoot).length);
+        }
+        return context;
+    }
+
+    /// `/compact`: shrink the stored conversation (see compactConversation).
+    void compact()
+    {
+        if (busy) { note("Stop the current turn first"); return; }
+        if (!conversation.length) { note("Nothing to compact"); return; }
+        immutable before = contextInfo();
+        conversation = compactConversation(conversation);
+        contextCached = false;
+        try
+            writeAgentConversation(projectRoot, sessionId, conversation);
+        catch (Exception) { }
+        immutable after = contextInfo();
+        note("Compacted context: ~" ~ formatTokens(before.tokens) ~ " -> ~"
+             ~ formatTokens(after.tokens) ~ " tokens (reasoning dropped, old "
+             ~ "tool output and file bodies shortened)");
+    }
+
+    private ContextStats context;
+    private size_t contextKey;
+    private bool contextCached;
+
     void newSession()
     {
         if (!projectRoot.length || busy) return;

@@ -168,6 +168,81 @@ void main()
 }
 FS";
 
+// Contact shadows between assembly parts. A second pass draws every part in a
+// flat id colour (red = part number, green/blue = 16-bit depth). The post pass
+// darkens a pixel next to a *different* part that is nearer or flush, so
+// pieces read as separate even when they touch with no gap in between.
+private enum idFragmentShaderSrc = q"IFS
+#version 120
+uniform float uId;
+void main()
+{
+    float z16 = floor(gl_FragCoord.z * 65535.0 + 0.5);
+    float hi = floor(z16 / 256.0);
+    float lo = z16 - hi * 256.0;
+    gl_FragColor = vec4(uId / 255.0, hi / 255.0, lo / 255.0, 1.0);
+}
+IFS";
+
+private enum postVertexShaderSrc = q"PVS
+#version 120
+attribute vec2 aPos;
+varying vec2 vUv;
+void main()
+{
+    vUv = aPos * 0.5 + 0.5;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+PVS";
+
+private enum postFragmentShaderSrc = q"PFS
+#version 120
+varying vec2 vUv;
+uniform sampler2D uScene;
+uniform sampler2D uId;
+uniform vec2 uTexel;
+uniform float uNear;
+uniform float uFar;
+uniform float uOrtho;
+uniform float uEps;
+uniform float uRange;
+float linz(vec4 s)
+{
+    float z = (floor(s.g * 255.0 + 0.5) * 256.0 + floor(s.b * 255.0 + 0.5)) / 65535.0;
+    if (uOrtho > 0.5) return uNear + z * (uFar - uNear);
+    return uNear * uFar / (uFar - z * (uFar - uNear));
+}
+float pid(vec4 s) { return floor(s.r * 255.0 + 0.5); }
+void main()
+{
+    vec4 col = texture2D(uScene, vUv);
+    vec4 me = texture2D(uId, vUv);
+    float id = pid(me);
+    if (id < 0.5) { gl_FragColor = col; return; }
+    float z = linz(me);
+    float shade = 0.0;
+    for (int ring = 0; ring < 2; ++ring)
+    {
+        float r = ring == 0 ? 2.5 : 6.0;
+        float wgt = ring == 0 ? 1.0 : 0.5;
+        for (int k = 0; k < 8; ++k)
+        {
+            float a = float(k) * 0.785398;
+            vec2 off = vec2(cos(a), sin(a)) * r * uTexel;
+            vec4 s = texture2D(uId, vUv + off);
+            float sid = pid(s);
+            if (sid > 0.5 && abs(sid - id) > 0.5)
+            {
+                float dz = z - linz(s);
+                if (dz > -uEps && dz < uRange) shade += wgt;
+            }
+        }
+    }
+    shade = min(shade / 6.0, 1.0);
+    gl_FragColor = vec4(col.rgb * (1.0 - 0.38 * shade), col.a);
+}
+PFS";
+
 // Lines for the OpenSCAD-style axis cross and ground grid.
 private enum lineVertexShaderSrc = q"LVS
 #version 120
@@ -234,6 +309,14 @@ private:
     float[3][] partOffsets;
     float[4][] partColors;   // rgb + 1 when the part has its own material
     int highlightPart = -1;
+    // Contact-shadow pass (parts only).
+    uint idFbo, idTex, idDepthRb, postFbo, postTex, quadVbo;
+    uint idProgram, postProgram;
+    int idProjLoc, idViewLoc, idOffsetLoc, idIdLoc, idPosLoc;
+    int postPosLoc, postSceneLoc, postIdLoc, postTexelLoc, postNearLoc,
+        postFarLoc, postOrthoLoc, postEpsLoc, postRangeLoc;
+    bool postActive;
+    bool contactShadows = true;
     bool diagnosticsDone;
     bool diagnosticsEnabled;
     bool woodReady;
@@ -288,7 +371,7 @@ public:
     /// The FBO colour texture, for display via ImGui::Image.
     void* textureID() const @trusted
     {
-        return cast(void*) cast(size_t) colorTex;
+        return cast(void*) cast(size_t) (postActive ? postTex : colorTex);
     }
 
     /// Upload a new mesh from an OCCT shape. Returns triangle count.
@@ -627,6 +710,7 @@ public:
             fitAll();
             fitPending = false;
         }
+        postActive = false;
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glViewport(0, 0, width, height);
         // OpenSCAD-style near-white canvas.
@@ -689,6 +773,13 @@ public:
 
             glDisableVertexAttribArray(posLocs[si]);
             glDisableVertexAttribArray(normLocs[si]);
+
+            if (contactShadows && mesh.vertexCount == 0 &&
+                partMeshes.length > 1 && idProgram != 0 && postProgram != 0)
+            {
+                immutable nearV = max(distance * 0.02f, 0.5f);
+                renderContactShadows(proj, view, nearV, far_);
+            }
         }
 
         if (diagnosticsEnabled && !diagnosticsDone)
@@ -778,6 +869,7 @@ private:
         glGenFramebuffers(1, &fbo);
         glGenTextures(1, &colorTex);
         glGenRenderbuffers(1, &depthRb);
+        initContactShadows();
         resizeTargets();
     }
 
@@ -818,6 +910,125 @@ private:
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
+    /// Draw the id pass and composite the shadowed image into postTex.
+    void renderContactShadows(ref Mat4 proj, ref Mat4 view, float nearV,
+                              float farV)
+    {
+        // Pass 1: flat id + depth per part.
+        glBindFramebuffer(GL_FRAMEBUFFER, idFbo);
+        glViewport(0, 0, width, height);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_DEPTH_TEST);
+        glUseProgram(idProgram);
+        glUniformMatrix4fv(idProjLoc, 1, GL_FALSE, proj.ptr);
+        glUniformMatrix4fv(idViewLoc, 1, GL_FALSE, view.ptr);
+        foreach (i, ref p; partMeshes)
+        {
+            glUniform1f(idIdLoc, cast(float) (i % 254 + 1));
+            glUniform3f(idOffsetLoc, partOffsets[i][0], partOffsets[i][1],
+                        partOffsets[i][2]);
+            glBindBuffer(GL_ARRAY_BUFFER, p.posVbo);
+            glVertexAttribPointer(idPosLoc, 3, GL_FLOAT, GL_FALSE, 0, null);
+            glEnableVertexAttribArray(idPosLoc);
+            glDrawArrays(GL_TRIANGLES, 0, p.vertexCount);
+        }
+        glDisableVertexAttribArray(idPosLoc);
+
+        // Pass 2: scene colour darkened next to neighbouring parts.
+        glBindFramebuffer(GL_FRAMEBUFFER, postFbo);
+        glViewport(0, 0, width, height);
+        glDisable(GL_DEPTH_TEST);
+        glUseProgram(postProgram);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, colorTex);
+        glUniform1i(postSceneLoc, 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, idTex);
+        glUniform1i(postIdLoc, 1);
+        glUniform2f(postTexelLoc, 1.0f / width, 1.0f / height);
+        glUniform1f(postNearLoc, orthographic ? 0.1f : nearV);
+        glUniform1f(postFarLoc, farV);
+        glUniform1f(postOrthoLoc, orthographic ? 1f : 0f);
+        glUniform1f(postEpsLoc, max(distance * 0.004f, 0.05f));
+        glUniform1f(postRangeLoc, max(distance * 0.4f, 1f));
+        glBindBuffer(GL_ARRAY_BUFFER, quadVbo);
+        glVertexAttribPointer(postPosLoc, 2, GL_FLOAT, GL_FALSE, 0, null);
+        glEnableVertexAttribArray(postPosLoc);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glDisableVertexAttribArray(postPosLoc);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glEnable(GL_DEPTH_TEST);
+        postActive = true;
+    }
+
+    void initContactShadows()
+    {
+        idProgram = createProgram(vertexShaderSrc, idFragmentShaderSrc);
+        idProjLoc = glGetUniformLocation(idProgram, "uProj");
+        idViewLoc = glGetUniformLocation(idProgram, "uView");
+        idOffsetLoc = glGetUniformLocation(idProgram, "uOffset");
+        idIdLoc = glGetUniformLocation(idProgram, "uId");
+        idPosLoc = glGetAttribLocation(idProgram, "aPosition");
+        postProgram = createProgram(postVertexShaderSrc, postFragmentShaderSrc);
+        postPosLoc = glGetAttribLocation(postProgram, "aPos");
+        postSceneLoc = glGetUniformLocation(postProgram, "uScene");
+        postIdLoc = glGetUniformLocation(postProgram, "uId");
+        postTexelLoc = glGetUniformLocation(postProgram, "uTexel");
+        postNearLoc = glGetUniformLocation(postProgram, "uNear");
+        postFarLoc = glGetUniformLocation(postProgram, "uFar");
+        postOrthoLoc = glGetUniformLocation(postProgram, "uOrtho");
+        postEpsLoc = glGetUniformLocation(postProgram, "uEps");
+        postRangeLoc = glGetUniformLocation(postProgram, "uRange");
+        glGenFramebuffers(1, &idFbo);
+        glGenTextures(1, &idTex);
+        glGenRenderbuffers(1, &idDepthRb);
+        glGenFramebuffers(1, &postFbo);
+        glGenTextures(1, &postTex);
+        glGenBuffers(1, &quadVbo);
+        immutable float[8] quad = [-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f];
+        glBindBuffer(GL_ARRAY_BUFFER, quadVbo);
+        glBufferData(GL_ARRAY_BUFFER, quad.length * float.sizeof, quad.ptr,
+                     GL_STATIC_DRAW);
+    }
+
+    static void setupTexture(uint tex, int w, int h, int filter)
+    {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, null);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+
+    void resizeContactTargets()
+    {
+        // Ids must not be interpolated: nearest filtering.
+        setupTexture(idTex, width, height, GL_NEAREST);
+        glBindRenderbuffer(GL_RENDERBUFFER, idDepthRb);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT, width, height);
+        glBindFramebuffer(GL_FRAMEBUFFER, idFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, idTex, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                                  GL_RENDERBUFFER, idDepthRb);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            stderr.writeln("warning: id framebuffer incomplete");
+
+        setupTexture(postTex, width, height, GL_LINEAR);
+        glBindFramebuffer(GL_FRAMEBUFFER, postFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, postTex, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            stderr.writeln("warning: post framebuffer incomplete");
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
     void resizeTargets()
     {
         glBindTexture(GL_TEXTURE_2D, colorTex);
@@ -841,6 +1052,7 @@ private:
         if (status != GL_FRAMEBUFFER_COMPLETE)
             stderr.writefln("warning: framebuffer incomplete (0x%x)", status);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        resizeContactTargets();
     }
 
     static uint compileShader(int type, const(char)* src)

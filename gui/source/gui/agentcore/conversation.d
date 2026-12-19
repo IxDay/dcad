@@ -17,7 +17,7 @@ import std.algorithm.sorting : sort;
 import std.datetime.systime : SysTime;
 import std.file : dirEntries, exists, mkdirRecurse, remove, rename, SpanMode,
                   timeLastModified;
-import std.json : JSONType, parseJSON;
+import std.json : JSONType, JSONValue, parseJSON;
 import std.path : baseName;
 import std.stdio : File;
 import std.string : strip;
@@ -124,4 +124,133 @@ string[] agentConversationSessions(string projectRoot)
     string[] result;
     foreach (session; sessions) result ~= session.id;
     return result;
+}
+
+/// Size of a conversation as the model sees it on every request.
+struct ContextStats
+{
+    size_t messages;
+    size_t bytes;
+    size_t reasoningBytes;
+
+    /// Rough token estimate: about four bytes per token for English and code.
+    size_t tokens() const { return (bytes + 3) / 4; }
+}
+
+/// Measure `conversation` plus the fixed system prompt (`systemBytes`).
+ContextStats contextStats(const(AgentChatMessage)[] conversation,
+                          size_t systemBytes = 0)
+{
+    ContextStats stats;
+    stats.bytes = systemBytes;
+    foreach (ref m; conversation)
+    {
+        ++stats.messages;
+        stats.bytes += 16 + m.role.length + m.content.length
+                     + m.toolCallID.length + m.reasoning.length;
+        stats.reasoningBytes += m.reasoning.length;
+        if (m.toolCalls.type != JSONType.null_)
+            stats.bytes += (cast() m.toolCalls).toString().length;
+    }
+    return stats;
+}
+
+/// "812", "12.4k" or "1.2M" for a token count.
+string formatTokens(size_t tokens)
+{
+    import std.format : format;
+    if (tokens < 1000) return format("%d", tokens);
+    if (tokens < 1_000_000) return format("%.1fk", tokens / 1000.0);
+    return format("%.1fM", tokens / 1_000_000.0);
+}
+
+private string clip(string text, size_t limit, string mark)
+{
+    if (text.length <= limit) return text;
+    size_t cut = limit;
+    while (cut > 0 && (text[cut] & 0xC0) == 0x80) --cut;   // keep UTF-8 valid
+    return text[0 .. cut] ~ mark;
+}
+
+/**
+ * Shrink a conversation without a model call. Everything before the latest
+ * user prompt keeps its shape (so tool calls still pair with their results)
+ * but loses the bulk: reasoning is dropped everywhere, old tool output and
+ * tool arguments (usually whole file bodies) are cut to a few lines, long
+ * messages are clipped. The latest turn keeps its tool output up to 2000
+ * bytes so the model still sees what it just did.
+ */
+AgentChatMessage[] compactConversation(const(AgentChatMessage)[] conversation)
+{
+    ptrdiff_t lastUser = -1;
+    foreach (i, ref m; conversation)
+        if (m.role == "user") lastUser = cast(ptrdiff_t) i;
+
+    AgentChatMessage[] result;
+    foreach (i, ref m; conversation)
+    {
+        auto c = AgentChatMessage(m.role, m.content, m.toolCallID,
+                                  m.toolCalls, "");
+        immutable old = cast(ptrdiff_t) i < lastUser;
+        final switch (m.role == "tool" ? 0 : m.role == "assistant" ? 1 : 2)
+        {
+            case 0:
+                c.content = clip(m.content, old ? 240 : 2000,
+                                 "\n[compacted]");
+                break;
+            case 1:
+                if (old) c.content = clip(m.content, 1200, " [compacted]");
+                break;
+            case 2:
+                c.content = clip(m.content, 1500, " [compacted]");
+                break;
+        }
+        if (old && m.toolCalls.type == JSONType.array)
+        {
+            auto calls = parseJSON((cast() m.toolCalls).toString());
+            foreach (ref call; calls.array)
+            {
+                auto fn = "function" in call;
+                if (fn is null) continue;
+                auto args = "arguments" in *fn;
+                if (args !is null && args.type == JSONType.string &&
+                    args.str.length > 240)
+                    fn.object["arguments"] = JSONValue(`{"compacted":true}`);
+            }
+            c.toolCalls = calls;
+        }
+        result ~= c;
+    }
+    return result;
+}
+
+unittest
+{
+    AgentChatMessage[] c;
+    c ~= AgentChatMessage("user", "make a floor");
+    c ~= AgentChatMessage("assistant", "", "",
+        parseJSON(`[{"id":"a","type":"function","function":{"name":"write","arguments":"`
+                  ~ "x".replicate(1000) ~ `"}}]`), "long thoughts");
+    c ~= AgentChatMessage("tool", "y".replicate(5000), "a");
+    c ~= AgentChatMessage("user", "now fix it");
+    c ~= AgentChatMessage("tool", "z".replicate(5000), "b");
+
+    immutable before = contextStats(c).bytes;
+    auto small = compactConversation(c);
+    immutable after = contextStats(small).bytes;
+    assert(after < before / 3);
+    assert(small.length == c.length);
+    assert(small[1].reasoning.length == 0);
+    assert(small[2].content.length < 300);              // old tool output
+    assert(small[4].content.length > 1500);             // latest turn kept
+    assert(small[1].toolCalls.array[0]["function"]["arguments"].str
+           == `{"compacted":true}`);
+    assert(formatTokens(12400) == "12.4k");
+}
+
+private string replicate(string s, size_t n)
+{
+    string r;
+    foreach (_; 0 .. n) r ~= s;
+    return r;
 }
