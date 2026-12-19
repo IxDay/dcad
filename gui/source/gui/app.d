@@ -16,6 +16,8 @@ import std.file : getcwd, rmdirRecurse, mkdirRecurse, exists, readText, write, d
                   SpanMode, isDir, tempDir, remove, rename;
 import std.path : absolutePath, buildPath, baseName, dirName, extension, relativePath;
 import std.uni : toLower;
+import gui.git_status : GitState, GitStatusMap, GitStatusWatcher;
+import gui.angles : AngleMark, oddAngles, formatDegrees;
 import std.string : toStringz, fromStringz, format, splitLines, startsWith,
                     endsWith, indexOf, lastIndexOf, strip, stripRight;
 import std.algorithm.sorting : sort;
@@ -935,6 +937,30 @@ void main(string[] args)
     bool agentScrollPending;
     /// Transcript messages whose long body the user expanded. Keyed by message
     /// index; cleared when a new session starts.
+    // Explorer git colours (VS Code Light+ decoration colours).
+    auto gitWatch = new GitStatusWatcher();
+    GitStatusMap gitMap;
+    double nextGitRefresh = 0;
+
+    void setGitLabelColor(string rel, bool isDir)
+    {
+        final switch (gitMap.stateOf(rel, isDir))
+        {
+            case GitState.clean: break;
+            case GitState.ignored:
+                dcad_gui_set_next_label_color(0.557f, 0.557f, 0.565f); break;
+            case GitState.untracked:
+                dcad_gui_set_next_label_color(0.000f, 0.443f, 0.000f); break;
+            case GitState.added:
+                dcad_gui_set_next_label_color(0.345f, 0.486f, 0.047f); break;
+            case GitState.modified:
+                dcad_gui_set_next_label_color(0.537f, 0.333f, 0.012f); break;
+            case GitState.deleted:
+            case GitState.conflicted:
+                dcad_gui_set_next_label_color(0.678f, 0.027f, 0.027f); break;
+        }
+    }
+
     bool[size_t] agentExpandedMsgs;
     /// Tool steps the user opened to see their exact input and output.
     bool[size_t] agentOpenSteps;
@@ -992,6 +1018,7 @@ void main(string[] args)
     int currentTab;
     ulong agentRevision = agent.revision;
     bool suppressRun;
+    bool playFromAgentTab;
     // Explorer actions. Dialogs and moves run after the tree is drawn, never
     // while it is being walked.
     bool runAfterOpen;
@@ -1485,6 +1512,7 @@ void main(string[] args)
             if (e.isDir)
             {
                 int open = folderOpen.get(key, false) ? 1 : 0;
+                setGitLabelColor(key, true);
                 immutable nodeOpen = dcad_gui_tree_node_icon(
                         key.toStringz, e.name.toStringz, &open,
                         iconTexture(open != 0 ? iconFolderOpen : iconFolder),
@@ -1505,6 +1533,7 @@ void main(string[] args)
                 int selected = key == currentFile ? 1 : 0;
                 auto fi = fileIcon(e.name);
                 immutable id = "##" ~ key;
+                setGitLabelColor(key, false);
                 if (dcad_gui_selectable_icon(
                         id.toStringz, e.name.toStringz, selected,
                         iconTexture(fi.texture), px(16), px(16)) != 0)
@@ -1527,6 +1556,20 @@ void main(string[] args)
             ("##" ~ icon).toStringz, iconTexture(icon), iconSize) != 0;
         dcad_gui_set_item_tooltip(tip.toStringz);
         return pressed;
+    }
+
+    /// Write the editor text to the current file (Save button, both tabs).
+    void saveCurrentFile()
+    {
+        if (!currentFile.length)
+            currentFile = project.entry;
+        immutable target = buildPath(projectRoot, currentFile);
+        auto editorText = fromStringz(dcad_textedit_get_text(editor)).idup;
+        write(target, editorText);
+        lsp.saveDocument(currentFile, editorText);
+        status = "Saved " ~ target;
+        nextGitRefresh = 0;     // the Explorer colours follow the save
+        updateTitle();
     }
 
     /// The SVG preview: fit, wheel zoom around the cursor, drag to pan.
@@ -1621,6 +1664,8 @@ void main(string[] args)
     bool showDims;                // "Dimensions" overlay toggle
     Element[] dimElements;        // element boxes at rest, for the overlay
     int hoverDimPart = -1;        // part hovered in the list last frame
+    AngleMark[] hoverAngles;      // non-right angles of that part (rest pose)
+    int hoverAnglesPart = -2;
     double[] poseOffsets;         // current per-part offsets (3 per part)
     bool animPlaying;
     double animTime;              // seconds into the current cycle
@@ -1677,6 +1722,7 @@ void main(string[] args)
             }
             dimElements = null;
             poseOffsets = null;
+            hoverAnglesPart = -2;
             if (hasAnimation)
             {
                 foreach (i; 0 .. count)
@@ -1953,10 +1999,20 @@ void main(string[] args)
         // When the agent finishes a turn that changed files, reload the open
         // file and restart the script (and its animation) from the start.
         // The open file is main.d unless the user switched to another one.
+        {
+            immutable gitNow = glfwGetTime();
+            if (gitNow >= nextGitRefresh)
+            {
+                nextGitRefresh = gitNow + 2.0;
+                gitWatch.request(projectRoot);
+            }
+            gitMap = gitWatch.current(projectRoot);
+        }
         immutable agentBusyNow = agent.busy;
         if (agentWasBusy && !agentBusyNow && agent.hasPatch)
         {
             dlog("agent turn finished with staged changes; reloading %s", currentFile);
+            nextGitRefresh = 0;
             // Relaunch the motion file of the directory the prompt was about
             // (the active file's folder): it shows the element taking itself
             // apart. Folders without one just reload the open file.
@@ -2136,16 +2192,7 @@ void main(string[] args)
                     doRun = true;
                 dcad_gui_same_line();
                 if (iconButton(iconSave, "Save script"))
-                {
-                    if (!currentFile.length)
-                        currentFile = project.entry;
-                    immutable target = buildPath(projectRoot, currentFile);
-                    auto editorText = fromStringz(dcad_textedit_get_text(editor)).idup;
-                    write(target, editorText);
-                    lsp.saveDocument(currentFile, editorText);
-                    status = "Saved " ~ target;
-                    updateTitle();
-                }
+                    saveCurrentFile();
                 dcad_gui_same_line();
                 dcad_gui_align_text_to_frame_padding();
                 dcad_gui_text_colored(displayName.toStringz,
@@ -2229,6 +2276,19 @@ void main(string[] args)
                 // borders: Enter sends, Esc interrupts, and /commands exposes
                 // every other action.
                 suppressRun = true;
+
+                // Same Play and Save buttons as the Code tab, so a turn can be
+                // followed by a run without switching tabs. (Cmd/Ctrl+Enter
+                // stays with the chat input; the button runs explicitly.)
+                if (iconButton(iconPlay, "Run script"))
+                    playFromAgentTab = true;
+                dcad_gui_same_line();
+                if (iconButton(iconSave, "Save script"))
+                    saveCurrentFile();
+                dcad_gui_same_line();
+                dcad_gui_align_text_to_frame_padding();
+                dcad_gui_text_colored(displayName.toStringz,
+                                      0.35f, 0.35f, 0.35f, 1);
 
                 // Ctrl/Cmd+O mirrors Claude Code: the transcript is compressed
                 // to one sentence per action by default, and this reveals the
@@ -2809,9 +2869,10 @@ void main(string[] args)
         dcad_gui_end();
 
         // Run after the editor frame so text is up to date.
-        if ((doRun && !suppressRun) || runAfterOpen)
+        if ((doRun && !suppressRun) || runAfterOpen || playFromAgentTab)
         {
             runAfterOpen = false;
+            playFromAgentTab = false;
             doRunScript();
         }
 
@@ -3103,6 +3164,50 @@ void main(string[] args)
                             formatMm(size(bx, 1)), 0.90f, 0.45f, 0.0f);
                     dimLine([bx[0], bx[1], bx[2]], [bx[0], bx[1], bx[5]],
                             formatMm(size(bx, 2)), 0.90f, 0.45f, 0.0f);
+                    // Every angle that is not 90 degrees, at its edge.
+                    if (hoverAnglesPart != hoverDimPart)
+                    {
+                        hoverAnglesPart = hoverDimPart;
+                        hoverAngles = null;
+                        auto shape = host.animPartShape(hoverDimPart);
+                        if (shape !is null)
+                        {
+                            DcadMesh m;
+                            if (dcad_mesh_shape(shape, deflection, &m) == 0)
+                            {
+                                scope(exit) dcad_mesh_free(&m);
+                                immutable n = cast(size_t) m.triangles * 9;
+                                hoverAngles = oddAngles(m.vertices[0 .. n],
+                                                        m.normals[0 .. n]);
+                                dlog("angles of part %d: %d marks", hoverDimPart, hoverAngles.length);
+                            }
+                        }
+                    }
+                    immutable po = poseOffsets.length >= (hp + 1) * 3
+                        ? [poseOffsets[hp * 3], poseOffsets[hp * 3 + 1],
+                           poseOffsets[hp * 3 + 2]] : [0.0, 0.0, 0.0];
+                    foreach (mark; hoverAngles)
+                    {
+                        double[3] mid = [
+                            (mark.a[0] + mark.b[0]) / 2 + po[0],
+                            (mark.a[1] + mark.b[1]) / 2 + po[1],
+                            (mark.a[2] + mark.b[2]) / 2 + po[2]];
+                        float ax, ay, bx2, by2, mx, my;
+                        if (toScreen([mark.a[0] + po[0], mark.a[1] + po[1],
+                                      mark.a[2] + po[2]], ax, ay) &&
+                            toScreen([mark.b[0] + po[0], mark.b[1] + po[1],
+                                      mark.b[2] + po[2]], bx2, by2) &&
+                            toScreen(mid, mx, my))
+                        {
+                            // The crease itself in violet, the angle beside it.
+                            dcad_gui_overlay_line(ax, ay, bx2, by2,
+                                                  0.55f, 0.15f, 0.75f, 1, 3);
+                            dcad_gui_overlay_text(mx + px(5), my - px(14),
+                                formatDegrees(mark.degrees).toStringz,
+                                0.55f, 0.15f, 0.75f, 1);
+                        }
+                    }
+
                     float tx, ty;
                     if (toScreen([(bx[0] + bx[3]) / 2, (bx[1] + bx[4]) / 2,
                                   bx[5]], tx, ty))

@@ -12,6 +12,7 @@ import std.process : environment;
 
 import bindbc.opengl;
 import gui.imgui : DcadMesh, dcad_mesh_shape, dcad_mesh_free;
+import gui.angles : creaseEdges;
 
 // --- Minimal column-major 4x4 matrix helpers --------------------------------
 private alias Mat4 = float[16];
@@ -168,6 +169,27 @@ void main()
 }
 FS";
 
+// The skeleton of every part: dark grey crease lines drawn over the surfaces,
+// nudged towards the camera so they do not z-fight with the faces they bound.
+private enum edgeVertexShaderSrc = q"EVS
+#version 120
+attribute vec3 aPosition;
+uniform mat4 uProj;
+uniform mat4 uView;
+uniform vec3 uOffset;
+void main()
+{
+    vec4 p = uProj * uView * vec4(aPosition + uOffset, 1.0);
+    p.z -= p.w * 0.00005;
+    gl_Position = p;
+}
+EVS";
+
+private enum edgeFragmentShaderSrc = q"EFS
+#version 120
+void main() { gl_FragColor = vec4(0.17, 0.17, 0.17, 1.0); }
+EFS";
+
 // Contact shadows between assembly parts. A second pass draws every part in a
 // flat id colour (red = part number, green/blue = 16-bit depth). The post pass
 // darkens a pixel next to a *different* part that is nearer or flush, so
@@ -223,8 +245,8 @@ void main()
     float shade = 0.0;
     for (int ring = 0; ring < 2; ++ring)
     {
-        float r = ring == 0 ? 2.5 : 6.0;
-        float wgt = ring == 0 ? 1.0 : 0.5;
+        float r = ring == 0 ? 1.5 : 3.0;
+        float wgt = ring == 0 ? 1.0 : 0.35;
         for (int k = 0; k < 8; ++k)
         {
             float a = float(k) * 0.785398;
@@ -238,8 +260,10 @@ void main()
             }
         }
     }
-    shade = min(shade / 6.0, 1.0);
-    gl_FragColor = vec4(col.rgb * (1.0 - 0.38 * shade), col.a);
+    shade = min(shade / 5.0, 1.0);
+    // Blend towards dark grey so the seam reads as a shadow whatever the
+    // part colour is.
+    gl_FragColor = vec4(mix(col.rgb, vec3(0.20), 0.55 * shade), col.a);
 }
 PFS";
 
@@ -270,6 +294,8 @@ private struct MeshGpu
     uint posVbo;
     uint normVbo;
     int vertexCount;
+    uint edgeVbo;       // skeleton: crease edges as GL_LINES
+    int edgeVertexCount;
     float[3] center;
     float radius;
 }
@@ -311,12 +337,14 @@ private:
     int highlightPart = -1;
     // Contact-shadow pass (parts only).
     uint idFbo, idTex, idDepthRb, postFbo, postTex, quadVbo;
-    uint idProgram, postProgram;
+    uint idProgram, postProgram, edgeProgram;
+    int edgeProjLoc, edgeViewLoc, edgeOffsetLoc;
     int idProjLoc, idViewLoc, idOffsetLoc, idIdLoc, idPosLoc;
     int postPosLoc, postSceneLoc, postIdLoc, postTexelLoc, postNearLoc,
         postFarLoc, postOrthoLoc, postEpsLoc, postRangeLoc;
     bool postActive;
     bool contactShadows = true;
+    bool shadowProbeDone;
     bool diagnosticsDone;
     bool diagnosticsEnabled;
     bool woodReady;
@@ -462,6 +490,18 @@ private:
         glBufferData(GL_ARRAY_BUFFER, m.triangles * 9 * float.sizeof,
                      m.normals, GL_STATIC_DRAW);
         g.vertexCount = m.triangles * 3;
+
+        // Skeleton lines: every edge where two faces meet at a clear angle.
+        immutable n = cast(size_t) m.triangles * 9;
+        auto lines = creaseEdges(m.vertices[0 .. n], m.normals[0 .. n]);
+        if (lines.length)
+        {
+            glGenBuffers(1, &g.edgeVbo);
+            glBindBuffer(GL_ARRAY_BUFFER, g.edgeVbo);
+            glBufferData(GL_ARRAY_BUFFER, lines.length * float.sizeof,
+                         lines.ptr, GL_STATIC_DRAW);
+            g.edgeVertexCount = cast(int) (lines.length / 3);
+        }
         return g;
     }
 
@@ -469,6 +509,7 @@ private:
     {
         if (g.posVbo) glDeleteBuffers(1, &g.posVbo);
         if (g.normVbo) glDeleteBuffers(1, &g.normVbo);
+        if (g.edgeVbo) glDeleteBuffers(1, &g.edgeVbo);
         g = MeshGpu.init;
     }
 
@@ -774,6 +815,9 @@ public:
             glDisableVertexAttribArray(posLocs[si]);
             glDisableVertexAttribArray(normLocs[si]);
 
+            if (!wireframe)
+                drawSkeleton(proj, view);
+
             if (contactShadows && mesh.vertexCount == 0 &&
                 partMeshes.length > 1 && idProgram != 0 && postProgram != 0)
             {
@@ -910,6 +954,32 @@ private:
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
+    void drawOneSkeleton(ref MeshGpu g, float[3] off)
+    {
+        if (g.edgeVertexCount == 0) return;
+        glUniform3f(edgeOffsetLoc, off[0], off[1], off[2]);
+        glBindBuffer(GL_ARRAY_BUFFER, g.edgeVbo);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, null);
+        glEnableVertexAttribArray(0);
+        glDrawArrays(GL_LINES, 0, g.edgeVertexCount);
+    }
+
+    /// Crease edges of every part (or of the single mesh).
+    void drawSkeleton(ref Mat4 proj, ref Mat4 view)
+    {
+        if (edgeProgram == 0) return;
+        glUseProgram(edgeProgram);
+        glUniformMatrix4fv(edgeProjLoc, 1, GL_FALSE, proj.ptr);
+        glUniformMatrix4fv(edgeViewLoc, 1, GL_FALSE, view.ptr);
+        glLineWidth(1.5f);
+        if (mesh.vertexCount > 0)
+            drawOneSkeleton(mesh, [0f, 0f, 0f]);
+        else
+            foreach (i, ref p; partMeshes)
+                drawOneSkeleton(p, partOffsets[i]);
+        glDisableVertexAttribArray(0);
+    }
+
     /// Draw the id pass and composite the shadowed image into postTex.
     void renderContactShadows(ref Mat4 proj, ref Mat4 view, float nearV,
                               float farV)
@@ -963,11 +1033,61 @@ private:
         glBindTexture(GL_TEXTURE_2D, 0);
         glEnable(GL_DEPTH_TEST);
         postActive = true;
+        if (!shadowProbeDone)
+        {
+            import gui.debuglog : dlog, debugEnabled;
+            if (debugEnabled)
+            {
+                shadowProbeDone = true;
+                auto ids = new ubyte[width * height * 4];
+                auto post = new ubyte[width * height * 4];
+                auto scene = new ubyte[width * height * 4];
+                glBindFramebuffer(GL_FRAMEBUFFER, idFbo);
+                glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, ids.ptr);
+                glBindFramebuffer(GL_FRAMEBUFFER, postFbo);
+                glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, post.ptr);
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, scene.ptr);
+                size_t covered, changed, darkLine;
+                bool[256] seen;
+                foreach (i; 0 .. cast(size_t) width * height)
+                {
+                    if (ids[i * 4] != 0) { ++covered; seen[ids[i * 4]] = true; }
+                    if (post[i * 4] != scene[i * 4]) ++changed;
+                    if (scene[i * 4] >= 38 && scene[i * 4] <= 48 && scene[i * 4 + 1] == scene[i * 4]) ++darkLine;
+                }
+                size_t distinct;
+                foreach (b; seen) if (b) ++distinct;
+                glBindFramebuffer(GL_FRAMEBUFFER, idFbo);
+                immutable idStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                int linked1, linked2;
+                glGetProgramiv(idProgram, 0x8B82, &linked1);
+                glGetProgramiv(postProgram, 0x8B82, &linked2);
+                dlog("id prog=%d linked=%d proj=%d view=%d off=%d id=%d pos=%d; post prog=%d linked=%d pos=%d scene=%d idLoc=%d fboStatus=0x%x",
+                     idProgram, linked1, idProjLoc, idViewLoc, idOffsetLoc,
+                     idIdLoc, idPosLoc, postProgram, linked2, postPosLoc,
+                     postSceneLoc, postIdLoc,
+                     idStatus);
+                dlog("contact shadows: %dx%d parts=%d idPixels=%d distinctIds=%d darkened=%d skeletonPixels=%d glerr=0x%x",
+                     width, height, partMeshes.length, covered, distinct,
+                     changed, darkLine, glGetError());
+            }
+        }
     }
 
     void initContactShadows()
     {
         idProgram = createProgram(vertexShaderSrc, idFragmentShaderSrc);
+        // Desktop GL draws nothing unless attribute 0 is an enabled array, and
+        // this program only has the position: pin it to slot 0 and relink.
+        glBindAttribLocation(idProgram, 0, "aPosition");
+        glLinkProgram(idProgram);
+        edgeProgram = createProgram(edgeVertexShaderSrc, edgeFragmentShaderSrc);
+        glBindAttribLocation(edgeProgram, 0, "aPosition");
+        glLinkProgram(edgeProgram);
+        edgeProjLoc = glGetUniformLocation(edgeProgram, "uProj");
+        edgeViewLoc = glGetUniformLocation(edgeProgram, "uView");
+        edgeOffsetLoc = glGetUniformLocation(edgeProgram, "uOffset");
         idProjLoc = glGetUniformLocation(idProgram, "uProj");
         idViewLoc = glGetUniformLocation(idProgram, "uView");
         idOffsetLoc = glGetUniformLocation(idProgram, "uOffset");

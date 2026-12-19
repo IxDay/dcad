@@ -1081,6 +1081,28 @@ static void restoreLastItem(const LastItem& r)
     ImGui::SetLastItemData(r.id, r.flags, r.status, r.rect);
 }
 
+// One-shot text colour for the label of the next tree/selectable icon row
+// (Explorer git status colours). Cleared after use.
+static bool g_nextLabelColorSet = false;
+static ImVec4 g_nextLabelColor;
+extern "C" void dcad_gui_set_next_label_color(float r, float g, float b)
+{
+    g_nextLabelColor = ImVec4(r, g, b, 1.0f);
+    g_nextLabelColorSet = true;
+}
+static void labelText(const char* label)
+{
+    if (g_nextLabelColorSet)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, g_nextLabelColor);
+        ImGui::TextUnformatted(label);
+        ImGui::PopStyleColor();
+        g_nextLabelColorSet = false;
+    }
+    else
+        ImGui::TextUnformatted(label);
+}
+
 extern "C" int dcad_gui_tree_node_icon(const char* id, const char* label,
                                        int* open, void* texID, float w, float h)
 {
@@ -1093,7 +1115,7 @@ extern "C" int dcad_gui_tree_node_icon(const char* id, const char* label,
     ImGui::SameLine(0, 2.0f * g_uiScale);
     ImGui::Image(texID, ImVec2(w, h));
     ImGui::SameLine(0, 4.0f * g_uiScale);
-    ImGui::TextUnformatted(label);
+    labelText(label);
     // Later calls (context menu, drag and drop) address the whole row.
     restoreLastItem(row);
     return isOpen ? 1 : 0;
@@ -1112,7 +1134,7 @@ extern "C" int dcad_gui_selectable_icon(const char* id, const char* label,
     ImGui::SameLine(0, ImGui::GetTreeNodeToLabelSpacing());
     ImGui::Image(texID, ImVec2(w, h));
     ImGui::SameLine(0, 4.0f * g_uiScale);
-    ImGui::TextUnformatted(label);
+    labelText(label);
     restoreLastItem(row);
     return clicked ? 1 : 0;
 }
