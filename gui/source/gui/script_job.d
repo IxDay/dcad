@@ -163,6 +163,16 @@ private:
 
             immutable began = MonoTime.currTime;
             h.setBusy(true);
+            // The plugin builds its geometry out of D objects that this
+            // process's collector can otherwise free while the build is still
+            // using them (another thread's allocations trigger a collection
+            // that does not see the plugin's roots). No collections in this
+            // process until the job is over; a build allocates little.
+            import core.memory : GC;
+            import std.process : environment;
+            immutable gcOff = environment.get("DCAD_JOB_NO_GCDISABLE", "") != "1";
+            if (gcOff) GC.disable();
+            scope(exit) if (gcOff) GC.enable();
             RunResult result;
             string key;
             try

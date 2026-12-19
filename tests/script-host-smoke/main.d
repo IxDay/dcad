@@ -6,7 +6,7 @@
  */
 module script_host_smoke;
 
-import std.stdio : writeln, stderr;
+import std.stdio : writeln, stderr, stdout;
 import core.thread.osthread : Thread;
 import core.time : dur;
 import std.algorithm : startsWith;
@@ -133,6 +133,79 @@ int main(string[] args)
         mkdirRecurse(keyWork);
         auto keyHost = new ScriptHost(keyWork, root, projectDir);
         writeln(keyHost.sourceCacheKey(source));
+        return 0;
+    }
+
+    // Stress mode: `--stress <project> <file> <count>` runs the file on the
+    // worker thread `count` times, each with a fresh compile (a comment is
+    // appended to the source), the way repeated agent turns do. Any crash
+    // shows up as a crash report; a run that returns an error is printed.
+    if (args.length >= 5 && args[1] == "--stress")
+    {
+        import gui.script_job : ScriptJobRunner, JobDone;
+        immutable projectDir = absolutePath(args[2]);
+        immutable entry = args[3];
+        immutable count = args[4].to!int;
+        auto work = buildPath(tempDir(), "dcad-stress-" ~ processId.to!string);
+        mkdirRecurse(work);
+        auto stressHost = new ScriptHost(work, root, projectDir);
+        // Optional background noise that mimics the UI thread: GC churn and
+        // tessellating shapes while the worker builds geometry.
+        shared bool stopNoise;
+        Thread[] noiseThreads;
+        immutable noise = environment.get("STRESS_NOISE", "");
+        if (noise.length && noise != "0")
+        {
+            import gui.imgui : DcadMesh, dcad_mesh_shape, dcad_mesh_free;
+            import dcad.dsl.workplane : Workplane;
+            auto churn = new Thread({
+                while (!stopNoise)
+                {
+                    string[] junk;
+                    foreach (i; 0 .. 2000) junk ~= "line " ~ i.to!string;
+                    ubyte[][] blobs;
+                    foreach (i; 0 .. 200) blobs ~= new ubyte[4096];
+                    Thread.sleep(dur!"msecs"(2));
+                }
+            });
+            if (noise == "1" || noise == "churn") churn.start();
+            auto mesher = new Thread({
+                while (!stopNoise)
+                {
+                    auto box = Workplane.create().box(10, 20, 30).shape;
+                    DcadMesh m;
+                    if (dcad_mesh_shape(cast(const(void)*)&box.native(), 0.5,
+                                        &m) == 0)
+                        dcad_mesh_free(&m);
+                    Thread.sleep(dur!"msecs"(1));
+                }
+            });
+            if (noise == "1" || noise == "mesh") mesher.start();
+            noiseThreads = [churn, mesher];
+        }
+        auto runner = new ScriptJobRunner(stressHost);
+        immutable base = readText(buildPath(projectDir, entry));
+        foreach (i; 0 .. count)
+        {
+            import core.memory : GC;
+            immutable usedBefore = GC.stats().usedSize;
+            runner.submit(base ~ "\n// stress " ~ i.to!string ~ "\n", null,
+                          entry);
+            JobDone done;
+            while (!runner.poll(done))
+                Thread.sleep(dur!"msecs"(20));
+            writeln("host GC used: ", usedBefore, " -> ", GC.stats().usedSize);
+            writeln("run ", i, ": ", done.result.ok() ? "ok" : "ERROR " ~
+                    done.result.error[0 .. (done.result.error.length < 200
+                        ? done.result.error.length : 200)],
+                    " parts=", stressHost.animPartCount(),
+                    " (", done.seconds, " s)");
+            stdout.flush();
+        }
+        stopNoise = true;
+        foreach (t; noiseThreads)
+            if (t.isRunning) t.join();
+        writeln("stress finished without a crash");
         return 0;
     }
 

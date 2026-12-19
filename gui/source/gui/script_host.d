@@ -390,7 +390,7 @@ private enum moduleDecl = ctRegex!`(?m)^\s*module\s+[\w.]+\s*;`;
 
 // Bump this whenever the generated wrapper ABI or compile flags change. It is
 // part of the key for plugins precompiled at release-build time.
-private enum string pluginCacheVersion = "dcad-plugin-key-v7";
+private enum string pluginCacheVersion = "dcad-plugin-key-v8";
 
 private void hashByte(ref ulong hash, ubyte b)
 {
@@ -856,6 +856,26 @@ public:
             // which is not part of the private toolchain. Static
             // druntime/Phobos keeps released plugins self-contained.
             cmd ~= "-link-defaultlib-shared=false";
+        }
+        version (OSX)
+        if (environment.get("DCAD_PLUGIN_SHARED_RUNTIME", "") != "1")
+        {
+            // Export only the plugin ABI. Left exported, each plugin's static
+            // druntime (GC instance, locks, runtime state) was bound by the
+            // dynamic loader to the host's, so plugin code allocated from the
+            // host's heap under a different lock than the host's own threads
+            // and corrupted it (freed or overwritten objects, crashes in
+            // captureAnimation). With the exports restricted every plugin
+            // keeps a private runtime.
+            immutable exportsFile = buildPath(workDir, "dcad-plugin-exports.txt");
+            if (!exists(exportsFile))
+                write(exportsFile,
+                    "_dcad_script_run\n_dcad_script_error\n"
+                    ~ "_dcad_script_material\n_dcad_anim_part_count\n"
+                    ~ "_dcad_anim_part_shape\n_dcad_anim_part_name\n"
+                    ~ "_dcad_anim_part_id\n_dcad_anim_part_material\n"
+                    ~ "_dcad_anim_pose\n_dcad_anim_free\n");
+            cmd ~= ["-L-exported_symbols_list", "-L" ~ exportsFile];
         }
         // LDC's object cache skips recompiling modules whose source did not
         // change (utils.d, dimensions.d, ...), which is most of a build.
