@@ -25,7 +25,7 @@ import std.algorithm.sorting : sort;
 import std.algorithm.searching : canFind, any;
 import std.array : array, join, split;
 import std.conv : to;
-import std.math : cos, exp, sqrt;
+import std.math : abs, cos, exp, sqrt;
 import std.process : environment;
 import core.thread.osthread : Thread;
 import core.time : dur;
@@ -313,8 +313,11 @@ private string lspMarkerText(LspDiagnostic[] diagnostics, string projectRoot,
     return result;
 }
 
-// Split the space left after the sidebar: 3/5 code editor, 2/5 preview.
-private enum float editorShare = 3.0f / 5.0f;
+// Split the space left after the sidebar: code editor and preview start at
+// 1/2 each; the divider between them can be dragged (see the splitter handle).
+private enum float editorShareDefault = 0.5f;
+private enum float editorShareMin = 0.2f;
+private enum float editorShareMax = 0.8f;
 
 /// Lines of a long transcript message shown before it folds into a
 /// click-to-expand row.
@@ -924,6 +927,7 @@ void main(string[] args)
     auto gitWatch = new GitStatusWatcher();
     GitStatusMap gitMap;
     double nextGitRefresh = 0;
+    float editorShareNow = editorShareDefault;   // code pane share, draggable
 
     void setGitLabelColor(string rel, bool isDir)
     {
@@ -2159,7 +2163,9 @@ void main(string[] args)
         // An SVG selected in the Explorer is shown alone, full width: the
         // code pane is hidden while the rendered preview is up.
         immutable svgFull = showSvg && svgTex !is null;
-        immutable editorW = svgFull ? 0f : availableW * editorShare;
+        immutable editorW = svgFull ? 0f : availableW * editorShareNow;
+        // A small gap between the panes holds the draggable divider.
+        immutable gapHalf = svgFull ? 0f : px(2);
         immutable viewportW = availableW - editorW;
         int hoveredPart = -1;
         bool uiCaptured;
@@ -2219,7 +2225,7 @@ void main(string[] args)
             displayName = displayName[0 .. 17] ~ "...";
 
         dcad_gui_set_next_window_pos(sidebarWidth, 0, condAlways);
-        dcad_gui_set_next_window_size(editorW, vh, condAlways);
+        dcad_gui_set_next_window_size(editorW - gapHalf, vh, condAlways);
         if (!svgFull && dcad_gui_begin("Script", fixedPaneFlags))
         {
             // Two fixed views share this pane. Neither tab can be dragged,
@@ -2963,8 +2969,8 @@ void main(string[] args)
         }
 
         // ---------------- Viewport pane ----------------
-        dcad_gui_set_next_window_pos(sidebarWidth + editorW, 0, condAlways);
-        dcad_gui_set_next_window_size(viewportW, vh, condAlways);
+        dcad_gui_set_next_window_pos(sidebarWidth + editorW + gapHalf, 0, condAlways);
+        dcad_gui_set_next_window_size(viewportW - gapHalf, vh, condAlways);
         immutable svgMode = showSvg && svgTex !is null;
         if (svgMode)
         {
@@ -3150,6 +3156,36 @@ void main(string[] args)
                 dcad_gui_overlay_text(lx, ly, label.text.toStringz,
                                       label.color[0], label.color[1],
                                       label.color[2], 1);
+            }
+
+            // Overall size of the element, always visible: bottom-left of the
+            // preview. For an assembly it is the assembled (rest) extent; while
+            // the pieces are apart a second figure gives the current extent.
+            if (dimElements.length)
+            {
+                immutable rest = union_(dimElements);
+                string text = "Overall " ~ formatMm(size(rest, 0)) ~ " x "
+                    ~ formatMm(size(rest, 1)) ~ " x " ~ formatMm(size(rest, 2))
+                    ~ " mm";
+                if (hasAnimation && poseOffsets.length >= dimElements.length * 3)
+                {
+                    Element[] moved_;
+                    foreach (i, e; dimElements)
+                        moved_ ~= Element(e.name, translated(e.box,
+                            poseOffsets[i * 3], poseOffsets[i * 3 + 1],
+                            poseOffsets[i * 3 + 2]));
+                    immutable now_ = union_(moved_);
+                    bool differs;
+                    foreach (k; 0 .. 3)
+                        if (abs(size(now_, k) - size(rest, k)) > 0.5)
+                            differs = true;
+                    if (differs)
+                        text ~= "   |   now " ~ formatMm(size(now_, 0)) ~ " x "
+                            ~ formatMm(size(now_, 1)) ~ " x "
+                            ~ formatMm(size(now_, 2)) ~ " mm";
+                }
+                dcad_gui_overlay_text(ix0 + px(10), iy1 - px(24),
+                                      text.toStringz, 0.30f, 0.30f, 0.30f, 1);
             }
 
             // A run that takes longer than a moment shows a loading bar over
@@ -3380,6 +3416,20 @@ void main(string[] args)
             hoverDimPart = hoveredPart;
         }
         dcad_gui_end();
+
+        // Divider between the code pane and the preview: drag to resize.
+        if (!svgFull)
+        {
+            float dragX = 0;
+            if (dcad_gui_splitter_handle("##splitter", sidebarWidth + editorW,
+                                         vh, px(4), &dragX) != 0 && dragX != 0)
+            {
+                float share = editorShareNow + dragX / availableW;
+                if (share < editorShareMin) share = editorShareMin;
+                if (share > editorShareMax) share = editorShareMax;
+                editorShareNow = share;
+            }
+        }
 
         dcad_gui_render();
         glfwSwapBuffers(window);

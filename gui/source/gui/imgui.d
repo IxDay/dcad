@@ -174,6 +174,8 @@ extern(C) nothrow @nogc
     int  dcad_gui_tree_node(const(char)* label, int* open);
     void dcad_gui_set_next_label_color(float r, float g, float b);
     void dcad_gui_set_next_label_palette(int kind);
+    int  dcad_gui_splitter_handle(const(char)* id, float centerX, float h,
+                                  float w, float* dx);
     void dcad_set_app_icon(const(char)* pngPath);
     int  dcad_gui_tree_node_icon(const(char)* id, const(char)* label,
                                  int* open, void* texID, float w, float h);

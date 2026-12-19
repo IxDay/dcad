@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.png" alt="dcad logo" width="120"></p>
+
 # dcad
 
 A statically typed CAD scripting library in D that binds OpenCASCADE (OCCT)

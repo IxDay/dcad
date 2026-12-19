@@ -965,6 +965,40 @@ extern "C" void dcad_gui_progress_bar_follow(float fraction, float w, float h,
     ImGui::GetWindowDrawList()->AddText(ImVec2(x, y),
         ImGui::GetColorU32(ImGuiCol_Text), label);
 }
+// Draggable divider between two side-by-side panes. A tiny borderless window
+// sits in the gap between them (nothing else underneath, so the panes never
+// see the drag). Returns 1 while dragging; `*dx` is the mouse movement.
+extern "C" int dcad_gui_splitter_handle(const char* id, float centerX,
+                                        float h, float w, float* dx)
+{
+    ImGui::SetNextWindowPos(ImVec2(centerX - w * 0.5f, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::Begin(id, nullptr,
+        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
+        ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoNav);
+    ImGui::InvisibleButton("##grip", ImVec2(w, h));
+    const bool hovered = ImGui::IsItemHovered();
+    const bool active = ImGui::IsItemActive();
+    if (hovered || active) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    *dx = active ? ImGui::GetIO().MouseDelta.x : 0.0f;
+    if (hovered || active)
+    {
+        // A thin accent line shows what can be dragged.
+        const float x = centerX;
+        ImGui::GetForegroundDrawList()->AddLine(
+            ImVec2(x, 0.0f), ImVec2(x, h),
+            ImGui::GetColorU32(active ? ImGuiCol_SeparatorActive
+                                      : ImGuiCol_SeparatorHovered), 1.0f);
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+    return active ? 1 : 0;
+}
+
 extern "C" void dcad_gui_separator(void) { ImGui::Separator(); }
 extern "C" void dcad_gui_vertical_separator(void)
 {

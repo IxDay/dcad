@@ -62,11 +62,23 @@ private void setError(string msg) {
     g_errorBuf[0 .. n] = s[0 .. n];
 }
 
+// A null Shape used to reach OCCT as a null pointer and crash the whole app
+// (a part whose builder returned Shape.init). Report it instead.
 private Shape toShape(T)(T value) {
     static if (is(T == Shape))
+    {
+        if (value is null)
+            throw new Exception("a part or element has a null shape "
+                ~ "(a build function returned no geometry)");
         return value;
+    }
     else static if (is(typeof(value.shape) == Shape))
+    {
+        if (value.shape is null)
+            throw new Exception("a part or element has a null shape "
+                ~ "(a build function returned no geometry)");
         return value.shape;
+    }
     else
         static assert(0, "result must be a Shape or a Workplane");
 }
@@ -150,6 +162,10 @@ private void captureAnimation(Parts, Poses)(Parts parts, Poses poses)
     }
     foreach (i, p; parts)
     {
+        static if (is(typeof(p.shape) == Shape))
+            if (p.shape is null)
+                throw new Exception("part \"" ~ partId(p) ~ "\" has a null "
+                    ~ "shape (its build function returned no geometry)");
         auto s = toShape(p.shape);
         if (g_animShapePtrs !is null)
             g_animShapePtrs[i] = dcad_shape_clone(&s.native());
@@ -198,6 +214,12 @@ private void captureAnimation(Parts, Poses)(Parts parts, Poses poses)
 
 extern(C) export void* dcad_script_run()
 {
+    // Collections during a build have freed live shapes (a crash in
+    // captureAnimation / dcadPoses with garbage pointers). Element builds are
+    // short and their garbage small, so collection is simply off for the run.
+    import core.memory : GC;
+    GC.disable();
+    scope(exit) GC.enable();
     try
     {
 PRELUDE_END";
@@ -368,7 +390,7 @@ private enum moduleDecl = ctRegex!`(?m)^\s*module\s+[\w.]+\s*;`;
 
 // Bump this whenever the generated wrapper ABI or compile flags change. It is
 // part of the key for plugins precompiled at release-build time.
-private enum string pluginCacheVersion = "dcad-plugin-key-v5";
+private enum string pluginCacheVersion = "dcad-plugin-key-v7";
 
 private void hashByte(ref ulong hash, ubyte b)
 {
