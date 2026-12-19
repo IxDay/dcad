@@ -935,32 +935,28 @@ void main(string[] args)
     /// Force one scroll-to-bottom after switching to the Agent tab, even when
     /// the transcript has not changed since the last visit.
     bool agentScrollPending;
-    /// Transcript messages whose long body the user expanded. Keyed by message
-    /// index; cleared when a new session starts.
-    // Explorer git colours (VS Code Light+ decoration colours).
+    // Explorer git colours: the editor's Base16 syntax palette.
     auto gitWatch = new GitStatusWatcher();
     GitStatusMap gitMap;
     double nextGitRefresh = 0;
 
     void setGitLabelColor(string rel, bool isDir)
     {
+        // Palette kinds are shared with the editor's syntax colours.
         final switch (gitMap.stateOf(rel, isDir))
         {
             case GitState.clean: break;
-            case GitState.ignored:
-                dcad_gui_set_next_label_color(0.557f, 0.557f, 0.565f); break;
+            case GitState.ignored: dcad_gui_set_next_label_palette(1); break;
             case GitState.untracked:
-                dcad_gui_set_next_label_color(0.000f, 0.443f, 0.000f); break;
-            case GitState.added:
-                dcad_gui_set_next_label_color(0.345f, 0.486f, 0.047f); break;
-            case GitState.modified:
-                dcad_gui_set_next_label_color(0.537f, 0.333f, 0.012f); break;
+            case GitState.added: dcad_gui_set_next_label_palette(2); break;
+            case GitState.modified: dcad_gui_set_next_label_palette(3); break;
             case GitState.deleted:
-            case GitState.conflicted:
-                dcad_gui_set_next_label_color(0.678f, 0.027f, 0.027f); break;
+            case GitState.conflicted: dcad_gui_set_next_label_palette(4); break;
         }
     }
 
+    /// Transcript messages whose long body the user expanded. Keyed by message
+    /// index; cleared when a new session starts.
     bool[size_t] agentExpandedMsgs;
     /// Tool steps the user opened to see their exact input and output.
     bool[size_t] agentOpenSteps;
@@ -2179,7 +2175,7 @@ void main(string[] args)
             currentTab = activeTab;
             // The Agent view is deliberately borderless and chrome-free; the
             // Code view keeps its separator before the script action row.
-            if (activeTab == 0) dcad_gui_separator();
+            dcad_gui_separator();
 
             float wx, wy, ww, wh;
             dcad_gui_get_window_pos(&wx, &wy);
@@ -2289,6 +2285,7 @@ void main(string[] args)
                 dcad_gui_align_text_to_frame_padding();
                 dcad_gui_text_colored(displayName.toStringz,
                                       0.35f, 0.35f, 0.35f, 1);
+                dcad_gui_separator();
 
                 // Ctrl/Cmd+O mirrors Claude Code: the transcript is compressed
                 // to one sentence per action by default, and this reveals the
@@ -2825,6 +2822,15 @@ void main(string[] args)
                         inputTextFlagsWordWrap,
                         &dcad_agent_prompt_history,
                         &g_agentPromptHistoryContext) != 0;
+
+                    // A vertical bar down the input's left edge: what is
+                    // typed here is the user's, everything above is the model's.
+                    {
+                        float px0, py0, px1, py1;
+                        dcad_gui_get_item_rect(&px0, &py0, &px1, &py1);
+                        dcad_gui_overlay_line(px0 - px(4), py0, px0 - px(4), py1,
+                                              0.514f, 0.703f, 0.774f, 1, px(3));
+                    }
 
                     if (dcad_gui_is_item_active() != 0 &&
                         dcad_gui_key_chord_pressed(keyEnter) != 0)

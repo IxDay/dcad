@@ -173,6 +173,7 @@ extern(C) nothrow @nogc
                                float vmin, float vmax);
     int  dcad_gui_tree_node(const(char)* label, int* open);
     void dcad_gui_set_next_label_color(float r, float g, float b);
+    void dcad_gui_set_next_label_palette(int kind);
     int  dcad_gui_tree_node_icon(const(char)* id, const(char)* label,
                                  int* open, void* texID, float w, float h);
     int  dcad_gui_selectable_icon(const(char)* id, const(char)* label,

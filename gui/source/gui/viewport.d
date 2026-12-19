@@ -136,13 +136,13 @@ void main()
     vec3 light = normalize(vec3(0.4, 0.7, 1.0));
     float diff = max(dot(n, light), 0.0);
     // Base16 Default Light yellow (#f7ca88), the VS Code theme's yellow.
-    vec3 base = vec3(0.969, 0.792, 0.533);
+    vec3 base = vec3(0.972, 0.812, 0.580);
     if (uBase.a > 0.5) base = uBase.rgb;
     vec3 col = base * (0.68 + 0.32 * diff);
     if (uHighlight > 0.5)
     {
         // VS Code selection blue, kept readable against the light canvas.
-        col = mix(col, vec3(0.29, 0.62, 0.80), 0.72) + 0.06 * diff;
+        col = mix(col, vec3(0.362, 0.658, 0.820), 0.72) + 0.06 * diff;
     }
     gl_FragColor = vec4(col, 1.0);
 }
@@ -161,10 +161,10 @@ void main()
     vec3 n = normalize(vNormal);
     vec3 light = vec3(-0.3948, 0.2818, 0.8745);
     float k = min(1.0, 0.60 + 0.53 * max(dot(n, light), 0.0));
-    vec3 base = uBase.a > 0.5 ? uBase.rgb : vec3(0.9137, 0.7608, 0.5490);
+    vec3 base = uBase.a > 0.5 ? uBase.rgb : vec3(0.9223, 0.7847, 0.5941);
     vec3 col = base * k;
     if (uHighlight > 0.5)
-        col = mix(col, vec3(0.29, 0.62, 0.80), 0.72) + 0.06 * k;
+        col = mix(col, vec3(0.362, 0.658, 0.820), 0.72) + 0.06 * k;
     gl_FragColor = vec4(col, 1.0);
 }
 FS";

@@ -312,6 +312,18 @@ static ImVec4 broc(unsigned int rgb, float a = 1.0f)
                   static_cast<float>(rgb & 0xFF) / 255.0f, a);
 }
 
+// "More pastel": move a colourful colour `amount` of the way to white. Greys
+// (text, borders, backgrounds) are left alone so contrast does not drop.
+static void pastelize(float& r, float& g, float& b, float amount)
+{
+    const float hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    const float lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    if (hi - lo < 0.10f) return;
+    r += (1.0f - r) * amount;
+    g += (1.0f - g) * amount;
+    b += (1.0f - b) * amount;
+}
+
 extern "C" void dcad_gui_apply_light_theme(void)
 {
     ImGui::StyleColorsLight();
@@ -394,6 +406,10 @@ extern "C" void dcad_gui_apply_light_theme(void)
     c[ImGuiCol_NavWindowingHighlight]  = broc(0x7cafc2, 0.6f);
     c[ImGuiCol_NavWindowingDimBg]      = broc(0x000000, 0.1f);
     c[ImGuiCol_ModalWindowDimBg]       = broc(0x000000, 0.25f);
+
+    // Slightly more pastel palette (10 %): accents and tints only.
+    for (int i = 0; i < ImGuiCol_COUNT; ++i)
+        pastelize(c[i].x, c[i].y, c[i].z, 0.10f);
 
     // Keep ImGui's own text metrics in sync with the font loaded above. The
     // default is derived from the font's legacy size on the first frame, but
@@ -1090,6 +1106,27 @@ extern "C" void dcad_gui_set_next_label_color(float r, float g, float b)
     g_nextLabelColor = ImVec4(r, g, b, 1.0f);
     g_nextLabelColorSet = true;
 }
+// Explorer git colours come from the same Base16 palette as the editor's
+// syntax colours (and the same pastel step): comment grey for ignored, string
+// green for new files, number orange for modified, red for deleted/conflicts.
+extern "C" void dcad_gui_set_next_label_palette(int kind)
+{
+    unsigned int rgb = 0;
+    switch (kind)
+    {
+        case 1: rgb = 0xb8b8b8; break;   // ignored  (comment)
+        case 2: rgb = 0xa1b56c; break;   // untracked / added (string)
+        case 3: rgb = 0xdc9656; break;   // modified (number)
+        case 4: rgb = 0xab4642; break;   // deleted / conflict (error)
+        default: return;
+    }
+    float r = ((rgb >> 16) & 0xff) / 255.0f;
+    float g = ((rgb >> 8) & 0xff) / 255.0f;
+    float b = (rgb & 0xff) / 255.0f;
+    pastelize(r, g, b, 0.10f);
+    g_nextLabelColor = ImVec4(r, g, b, 1.0f);
+    g_nextLabelColorSet = true;
+}
 static void labelText(const char* label)
 {
     if (g_nextLabelColorSet)
@@ -1386,8 +1423,14 @@ extern "C" void dcad_textedit_set_light_palette(void* ed)
     using PI = TextEditor::PaletteIndex;
     auto p = TextEditor::GetLightPalette();
     auto set = [&p](PI i, unsigned int rgb, unsigned int a = 0xff) {
+        // Same pastel step as the UI theme, so editor and chrome agree.
+        float r = ((rgb >> 16) & 0xff) / 255.0f;
+        float g = ((rgb >> 8) & 0xff) / 255.0f;
+        float b = (rgb & 0xff) / 255.0f;
+        pastelize(r, g, b, 0.10f);
         p[static_cast<size_t>(i)] =
-            IM_COL32((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff, a);
+            IM_COL32(int(r * 255 + 0.5f), int(g * 255 + 0.5f),
+                     int(b * 255 + 0.5f), a);
     };
     // Base16 Default Light token colours, mapped to ImGuiColorTextEdit.
     set(PI::Default,           0x383838);
