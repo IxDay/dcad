@@ -18,7 +18,9 @@ import core.sync.condition : Condition;
 import core.sync.mutex : Mutex;
 import core.thread : Thread;
 import core.time : MonoTime;
+import std.conv : to;
 
+import gui.debuglog : debugSnapshot, debugState, dumpException;
 import gui.script_host : RunResult, ScriptHost;
 
 /// A finished job, handed to the GUI thread by `poll`.
@@ -163,6 +165,8 @@ private:
 
             immutable began = MonoTime.currTime;
             h.setBusy(true);
+            debugState("job", "#" ~ req.id.to!string ~ " " ~ req.file);
+            debugSnapshot();
             // The plugin builds its geometry out of D objects that this
             // process's collector can otherwise free while the build is still
             // using them (another thread's allocations trigger a collection
@@ -184,7 +188,13 @@ private:
                 result = h.runPrepared(prepared, req.source);
             }
             catch (Throwable e)
+            {
+                if (cast(Exception) e is null)
+                    dumpException(e, "script worker, " ~ req.file, false);
                 result = RunResult(null, "script host failed: " ~ e.msg.idup);
+            }
+            debugState("job", "");
+            debugSnapshot();
             immutable seconds =
                 (MonoTime.currTime - began).total!"usecs" / 1e6;
 

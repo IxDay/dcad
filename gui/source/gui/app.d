@@ -38,7 +38,7 @@ import gui.agent_commands : parseAgentCommand, agentCommandArgs,
                             agentCommandHelp, agentModelPickerMove;
 import gui.agentcore.native_transport : AgentNativeTransport;
 import gui.platform : processId, nativeHandles, resourceRoot;
-import gui.debuglog : handleCrashReportArg, initDebug, dlog, debugState, debugPhase, debugPhaseEnd, debugHeartbeat;
+import gui.debuglog : dumpException, handleCrashReportArg, initDebug, dlog, debugState, debugPhase, debugPhaseEnd, debugHeartbeat;
 import gui.project : Project, ProjectChoice, askProjectChoice,
                      chooseExistingProject, chooseProjectParent,
                      fallbackProjectRoot, newProjectRoot;
@@ -494,6 +494,18 @@ private int exportHeadless(string root, string outPath, string projectDir,
 }
 
 void main(string[] args)
+{
+    try guiMain(args);
+    catch (Throwable t)
+    {
+        // Last gate: an exception or Error that nothing handled is written to
+        // a report (trace, state, heap, recent log) before the process dies.
+        dumpException(t, "main thread", true);
+        throw t;
+    }
+}
+
+void guiMain(string[] args)
 {
     // All runtime files live beside the released binary. In a source checkout
     // the repository root is found instead, so `dub run :gui` keeps working.

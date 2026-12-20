@@ -63,8 +63,12 @@ private __gshared char[1024] g_exePath;       // NUL-terminated
 version (Posix)
 {
     private __gshared pthread_t g_mainThread;
-    private __gshared char*[4] g_helperArgv;
+    private __gshared char*[5] g_helperArgv;
+    private __gshared char[24] g_pidStr;
 }
+private __gshared char[2048] g_snap;       // periodic GC / thread snapshot
+private __gshared size_t g_snapLen;
+private __gshared long g_snapMs;
 
 /// True when verbose debug logging is active.
 bool debugEnabled() { return g_verbose; }
@@ -102,6 +106,7 @@ string[] initDebug(string[] args)
     }
     installAssertHandler();
     recordEnvironment(args);
+    debugSnapshot();
 
     // A crash report left by the previous run, printed demangled and then
     // marked as reported, so the user always sees what went wrong last time.
@@ -132,7 +137,11 @@ bool handleCrashReportArg(string[] args)
 {
     if (args.length < 3 || args[1] != "--crash-report") return false;
     try
-        stderr.fputsLine(prettyReport(readText(args[2])));
+    {
+        if (args.length >= 4 && environment.get("DCAD_CRASH_NO_SNAPSHOT", "") != "1")
+            appendProcessSnapshot(args[2], args[3]);
+        stderr.fputsLine(prettyReport(terminalPart(readText(args[2]))));
+    }
     catch (Exception e)
         stderr.fputsLine("cannot read crash report " ~ args[2] ~ ": " ~ e.msg);
     return true;
@@ -189,8 +198,14 @@ private __gshared bool g_watching;
 /// process written next to the log so the blocking call is visible.
 void debugHeartbeat()
 {
-    if (!g_verbose) return;
+    if (!g_on) return;
     immutable nowMs = (MonoTime.currTime - g_start).total!"msecs";
+    if (nowMs - g_snapMs > 1000)
+    {
+        g_snapMs = nowMs;
+        debugSnapshot();
+    }
+    if (!g_verbose) return;
     if (g_watching && g_beatMs > 0 && nowMs - g_beatMs > 400)
         dlog("UI resumed after a %d ms freeze", nowMs - g_beatMs);
     g_beatMs = nowMs;
@@ -226,6 +241,37 @@ void debugHeartbeat()
     });
     t.isDaemon = true;
     t.start();
+}
+
+/// Refresh the numbers a crash report prints about the managed heap and the
+/// threads. The crash handler cannot ask the collector (it may hold its lock),
+/// so it prints the last values stored here: once a second and at every job
+/// start and end.
+void debugSnapshot()
+{
+    if (!g_on) return;
+    try
+    {
+        import core.memory : GC;
+        import core.thread : Thread;
+        import std.array : join;
+        auto st = GC.stats();
+        auto pr = GC.profileStats();
+        string[] names;
+        foreach (t; Thread.getAll())
+            names ~= t.name.length ? t.name : "(unnamed)";
+        immutable text = format(
+            "gc used=%d KB free=%d KB collections=%d pause total=%s max=%s\n"
+            ~ "gc at %d ms since start\nD threads (%d): %s\n",
+            st.usedSize / 1024, st.freeSize / 1024, pr.numCollections,
+            pr.totalPauseTime, pr.maxPauseTime,
+            (MonoTime.currTime - g_start).total!"msecs",
+            names.length, names.join(", "));
+        immutable n = text.length < g_snap.length ? text.length : g_snap.length;
+        g_snap[0 .. n] = text[0 .. n];
+        g_snapLen = n;
+    }
+    catch (Throwable) {}
 }
 
 private string stateValue(string key)
@@ -330,7 +376,11 @@ private void prepareCrashFiles()
         g_helperArgv[0] = g_exePath.ptr;
         g_helperArgv[1] = cast(char*) flag.ptr;
         g_helperArgv[2] = g_crashPath.ptr;
-        g_helperArgv[3] = null;
+        immutable ps = getpid().to!string;
+        g_pidStr[0 .. ps.length] = ps[];
+        g_pidStr[ps.length] = 0;
+        g_helperArgv[3] = g_pidStr.ptr;
+        g_helperArgv[4] = null;
     }
 }
 
@@ -422,6 +472,151 @@ string prettyReport(string text)
     return lines.join("\n");
 }
 
+
+private enum snapshotMarker = "-- process snapshot";
+
+/// What goes to the terminal: the report without the (long) snapshot.
+private string terminalPart(string text)
+{
+    immutable at = text.indexOf(snapshotMarker);
+    if (at < 0) return text;
+    return text[0 .. at] ~ "(every thread's stack, the memory map and more are "
+        ~ "in the report file after the line \"" ~ snapshotMarker ~ "\")\n";
+}
+
+/// Run `args`, capturing stdout+stderr, killed after `seconds`.
+private string runCapture(string[] args, int seconds, string tmp)
+{
+    import std.process : spawnProcess, tryWait, kill, Config;
+    import std.stdio : File;
+    import core.thread : Thread;
+    import core.time : msecs;
+    import std.file : remove;
+    try
+    {
+        {
+            auto f = File(tmp, "wb");
+            auto pid = spawnProcess(args, File("/dev/null"), f, f, null, Config.none);
+            foreach (i; 0 .. seconds * 10)
+            {
+                if (tryWait(pid).terminated) break;
+                Thread.sleep(100.msecs);
+                if (i == seconds * 10 - 1) kill(pid);
+            }
+        }
+        auto t = readText(tmp);
+        remove(tmp);
+        return t;
+    }
+    catch (Exception e)
+        return "(" ~ args[0] ~ " failed: " ~ e.msg ~ ")\n";
+}
+
+private string firstLines(string text, size_t n)
+{
+    import std.array : join;
+    auto lines = text.splitLines;
+    return (lines.length > n ? lines[0 .. n] ~ "... (cut)" : lines).join("\n") ~ "\n";
+}
+
+/// Helper process, parent still alive in its crash handler: take everything
+/// an outside observer can see (all thread stacks, memory map, task state) and
+/// append it to the report. Like a core dump summary, minus the gigabytes.
+private void appendProcessSnapshot(string report, string pidText)
+{
+    import std.file : append;
+    import std.string : strip;
+    version (Posix)
+    {
+        import core.sys.posix.signal : kill;
+        immutable pid = pidText.strip.to!int;
+        if (kill(pid, 0) != 0) return;
+        string o = "\n" ~ snapshotMarker ~ " of pid " ~ pidText ~ " --\n";
+        immutable tmp = report ~ ".snap";
+        version (OSX)
+        {
+            o ~= "\n-- all thread stacks (sample) --\n";
+            immutable sampled = runCapture(["sample", pidText, "1", "-mayDie"], 20, tmp);
+            o ~= firstLines(sampled, 600);
+            o ~= "\n-- memory regions (vmmap -summary) --\n";
+            o ~= firstLines(runCapture(["vmmap", "-summary", pidText], 15, tmp), 80);
+            o ~= "\n-- open files (lsof) --\n";
+            o ~= firstLines(runCapture(["lsof", "-p", pidText], 10, tmp), 60);
+        }
+        else
+        {
+            foreach (name; ["status", "limits", "smaps_rollup"])
+            {
+                o ~= "\n-- /proc/" ~ pidText ~ "/" ~ name ~ " --\n";
+                try o ~= readText("/proc/" ~ pidText ~ "/" ~ name);
+                catch (Exception) o ~= "(unavailable)\n";
+            }
+            o ~= "\n-- threads (/proc/<pid>/task/*/comm) --\n";
+            try
+                foreach (e; dirEntries("/proc/" ~ pidText ~ "/task", SpanMode.shallow))
+                    o ~= e.name.baseName ~ " "
+                       ~ readText(buildPath(e.name, "comm"));
+            catch (Exception) {}
+            o ~= "\n-- memory map (/proc/<pid>/maps) --\n";
+            try o ~= firstLines(readText("/proc/" ~ pidText ~ "/maps"), 400);
+            catch (Exception) o ~= "(unavailable)\n";
+            o ~= "\n-- all thread stacks (gdb, if installed) --\n";
+            o ~= firstLines(runCapture(["gdb", "-p", pidText, "-batch", "-ex",
+                "thread apply all bt full"], 30, tmp), 800);
+        }
+        append(report, o);
+    }
+}
+
+/// Write a report for an exception that reaches a thread's top level (an
+/// `Error` such as a range violation or a failed assert, or anything that
+/// would end the program). `fatal` reports are named `crash-*` so the next
+/// launch prints them; others are `error-*`. Returns the file written.
+string dumpException(Throwable t, string where, bool fatal)
+{
+    if (!g_on) return null;
+    try
+    {
+        import core.thread : Thread;
+        debugSnapshot();
+        string o = "\n==================== DCAD " ~ (fatal ? "CRASH" : "ERROR")
+            ~ " ====================\n";
+        o ~= "uncaught " ~ typeid(t).name ~ " in " ~ where ~ "\n";
+        o ~= "thread: " ~ (Thread.getThis.name.length
+                           ? Thread.getThis.name : "(unnamed)") ~ "\n\n";
+        o ~= "-- exception (with D stack trace) --\n" ~ t.toString() ~ "\n";
+        o ~= "\n-- state --\n";
+        synchronized (g_lock)
+            foreach (ref sl; g_state)
+                if (sl.keyLen)
+                    o ~= sl.key[0 .. sl.keyLen].idup ~ " = "
+                       ~ sl.val[0 .. sl.valLen].idup ~ "\n";
+        o ~= "\n-- heap and threads (last snapshot) --\n"
+           ~ g_snap[0 .. g_snapLen].idup;
+        o ~= "\n-- last log lines --\n";
+        synchronized (g_lock)
+        {
+            immutable total = g_ringPos;
+            if (total <= ringSize) o ~= g_ring[0 .. total].idup;
+            else
+            {
+                immutable start = total % ringSize;
+                o ~= g_ring[start .. $].idup ~ g_ring[0 .. start].idup;
+            }
+        }
+        o ~= "\n==================== END ====================\n";
+        immutable dir = logDirectory();
+        mkdirRecurse(dir);
+        immutable path = buildPath(dir, (fatal ? "crash-" : "error-")
+                                   ~ timestamp() ~ "-exception.txt");
+        import std.file : write;
+        write(path, o);
+        stderr.fputsLine(prettyReport(o) ~ "\n(report saved to " ~ path ~ ")");
+        return path;
+    }
+    catch (Throwable) { return null; }
+}
+
 private void reportPreviousCrashes()
 {
     try
@@ -435,7 +630,7 @@ private void reportPreviousCrashes()
         foreach (report; reports)
         {
             stderr.fputsLine("\n=== dcad crashed last time (" ~ report ~ ") ===");
-            stderr.fputsLine(prettyReport(readText(report)));
+            stderr.fputsLine(prettyReport(terminalPart(readText(report))));
             rename(report, report[0 .. $ - 4] ~ ".reported.txt");
         }
     }
@@ -511,8 +706,160 @@ version (Posix)
         }
     }
 
+
+    version (OSX)
+    {
+        extern (C) private nothrow @nogc
+        {
+            uint _dyld_image_count();
+            const(char)* _dyld_get_image_name(uint);
+            ptrdiff_t _dyld_get_image_vmaddr_slide(uint);
+        }
+    }
+
+    private bool cStartsWith(const(char)* s, string prefix) nothrow @nogc
+    {
+        foreach (i, c; prefix)
+            if (s[i] != c) return false;
+        return true;
+    }
+
+    /// When the faulting address is made of printable bytes, the crash is
+    /// almost always text written over a pointer: show the text.
+    private void faultAddressText(int fd, ulong addr) nothrow @nogc
+    {
+        if (addr == 0) return;
+        char[8] t;
+        size_t printable;
+        foreach (i; 0 .. 8)
+        {
+            immutable b = cast(ubyte)(addr >> (8 * i));
+            t[i] = b >= 0x20 && b < 0x7f ? cast(char) b : '.';
+            if (b >= 0x20 && b < 0x7f) ++printable;
+        }
+        if (printable < 6) return;
+        w(fd, "\nfault address as text (bytes, low first): \"");
+        w(fd, t[]);
+        w(fd, "\"  <- text was written over a pointer: memory corruption");
+    }
+
+    private void resourceUsage(int fd) nothrow @nogc
+    {
+        import core.sys.posix.sys.resource : getrusage, rusage, RUSAGE_SELF;
+        rusage ru;
+        if (getrusage(RUSAGE_SELF, &ru) != 0) return;
+        w(fd, "cpu user: "); wnum(fd, ru.ru_utime.tv_sec);
+        w(fd, " s, system: "); wnum(fd, ru.ru_stime.tv_sec); w(fd, " s\n");
+    }
+
+    private void regLine(int fd, const(char)[] name, ulong v) nothrow @nogc
+    {
+        w(fd, name); w(fd, " = "); whex(fd, v); w(fd, "\n");
+    }
+
+    /// Registers from the signal context (macOS arm64 and x86-64). Returns
+    /// false on other platforms.
+    private bool dumpRegisters(int fd, void* ctx, out ulong pc, out ulong sp,
+                               out ulong fp) nothrow @nogc
+    {
+        version (OSX)
+        {
+            if (ctx is null) return false;
+            // ucontext: mcontext pointer at offset 48 on Darwin.
+            auto mc = *cast(ubyte**)(cast(ubyte*) ctx + 48);
+            if (mc is null) return false;
+            version (AArch64)
+            {
+                auto es = cast(ulong*) mc;
+                regLine(fd, "far", es[0]);
+                regLine(fd, "esr", cast(uint) es[1]);
+                auto r = cast(ulong*)(mc + 16);
+                static immutable string[29] xn = [
+                    "x0","x1","x2","x3","x4","x5","x6","x7","x8","x9","x10",
+                    "x11","x12","x13","x14","x15","x16","x17","x18","x19",
+                    "x20","x21","x22","x23","x24","x25","x26","x27","x28"];
+                foreach (i; 0 .. 29) regLine(fd, xn[i], r[i]);
+                regLine(fd, "fp", r[29]); regLine(fd, "lr", r[30]);
+                regLine(fd, "sp", r[31]); regLine(fd, "pc", r[32]);
+                fp = r[29]; sp = r[31]; pc = r[32];
+                return true;
+            }
+            else version (X86_64)
+            {
+                auto r = cast(ulong*)(mc + 16);
+                static immutable string[21] xn = [
+                    "rax","rbx","rcx","rdx","rdi","rsi","rbp","rsp","r8","r9",
+                    "r10","r11","r12","r13","r14","r15","rip","rflags","cs",
+                    "fs","gs"];
+                foreach (i; 0 .. 21) regLine(fd, xn[i], r[i]);
+                fp = r[6]; sp = r[7]; pc = r[16];
+                return true;
+            }
+            else return false;
+        }
+        else return false;
+    }
+
+    /// Walk the frame-pointer chain starting at the fault, so the report shows
+    /// the faulting code and its callers instead of the handler's own frames.
+    private void faultBacktrace(int fd, ulong pc, ulong sp, ulong fp) nothrow @nogc
+    {
+        void*[48] fr;
+        int n;
+        fr[n++] = cast(void*) pc;
+        ulong f = fp;
+        while (n < fr.length && f >= sp && f < sp + 0x1000000 && (f & 7) == 0)
+        {
+            auto p = cast(ulong*) f;
+            immutable ret = p[1];
+            if (ret == 0) break;
+            fr[n++] = cast(void*) ret;
+            immutable next = p[0];
+            if (next <= f) break;
+            f = next;
+        }
+        backtrace_symbols_fd(fr.ptr, n, fd);
+    }
+
+    private void dumpStackWords(int fd, ulong sp) nothrow @nogc
+    {
+        if (sp == 0 || (sp & 7) != 0) return;
+        auto p = cast(ulong*) sp;
+        foreach (i; 0 .. 32)
+        {
+            w(fd, "+"); wnum(fd, i * 8); w(fd, ": "); whex(fd, p[i]); w(fd, "  ");
+            char[8] t;
+            foreach (j; 0 .. 8)
+            {
+                immutable b = cast(ubyte)(p[i] >> (8 * j));
+                t[j] = b >= 0x20 && b < 0x7f ? cast(char) b : '.';
+            }
+            w(fd, t[]); w(fd, "\n");
+        }
+    }
+
+    private void dumpImages(int fd) nothrow @nogc
+    {
+        version (OSX)
+        {
+            foreach (i; 0 .. _dyld_image_count())
+            {
+                auto name = _dyld_get_image_name(i);
+                if (name is null || cStartsWith(name, "/usr/lib/")
+                    || cStartsWith(name, "/System/")) continue;
+                size_t len;
+                while (name[len]) ++len;
+                w(fd, name[0 .. len]); w(fd, "  slide ");
+                whex(fd, cast(ulong) _dyld_get_image_vmaddr_slide(i));
+                w(fd, "\n");
+            }
+        }
+        else w(fd, "(see the process snapshot: /proc/<pid>/maps)\n");
+    }
+
     /// The whole report, written to `fd`.
-    private void dumpReport(int fd, int sig, siginfo_t* info) nothrow @nogc
+    private void dumpReport(int fd, int sig, siginfo_t* info,
+                            void* ctx = null) nothrow @nogc
     {
         w(fd, "\n==================== DCAD CRASH ====================\n");
         w(fd, "signal: "); wnum(fd, sig); w(fd, " "); w(fd, signalName(sig));
@@ -528,6 +875,7 @@ version (Posix)
             w(fd, "worker thread ");
             w(fd, n ? name[0 .. n] : "(unnamed)");
         }
+        faultAddressText(fd, cast(ulong) info.si_addr);
         w(fd, "\n\n-- state --\n");
         foreach (ref s; g_state)
             if (s.keyLen)
@@ -535,7 +883,22 @@ version (Posix)
                 w(fd, s.key[0 .. s.keyLen]); w(fd, " = ");
                 w(fd, s.val[0 .. s.valLen]); w(fd, "\n");
             }
-        w(fd, "\n-- native backtrace --\n");
+        w(fd, "\n-- heap and threads (last snapshot) --\n");
+        w(fd, g_snap[0 .. g_snapLen]);
+        resourceUsage(fd);
+        w(fd, "\n-- registers --\n");
+        ulong pc, sp, fp;
+        immutable haveRegs = dumpRegisters(fd, ctx, pc, sp, fp);
+        if (haveRegs)
+        {
+            w(fd, "\n-- backtrace of the faulting thread (from the fault) --\n");
+            faultBacktrace(fd, pc, sp, fp);
+            w(fd, "\n-- stack words at sp --\n");
+            dumpStackWords(fd, sp);
+        }
+        w(fd, "\n-- loaded images (non-system, with load slide) --\n");
+        dumpImages(fd);
+        w(fd, "\n-- native backtrace (from the handler) --\n");
         void*[64] frames;
         immutable n = backtrace(frames.ptr, cast(int) frames.length);
         backtrace_symbols_fd(frames.ptr, n, fd);
@@ -552,11 +915,11 @@ version (Posix)
         w(fd, "\n==================== END CRASH ====================\n");
     }
 
-    extern (C) private void crashHandler(int sig, siginfo_t* info, void*) nothrow @nogc
+    extern (C) private void crashHandler(int sig, siginfo_t* info, void* ctx) nothrow @nogc
     {
         int fd = open(g_crashPath.ptr, O_WRONLY | O_CREAT | O_APPEND, 420);
         immutable haveFile = fd >= 0;
-        if (haveFile) dumpReport(fd, sig, info);
+        if (haveFile) dumpReport(fd, sig, info, ctx);
 
         // Print it to the terminal, demangled, through a helper process.
         // If that cannot start, fall back to the raw report on stderr.
@@ -576,7 +939,7 @@ version (Posix)
                 printed = status == 0;
             }
         }
-        if (!printed) dumpReport(2, sig, info);
+        if (!printed) dumpReport(2, sig, info, ctx);
         if (haveFile)
         {
             w(2, "(report saved to ");
