@@ -25,6 +25,7 @@ enum AgentEventType
     stepStreamed,
     stepEnded,
     stepFailed,
+    retrying,
     textDelta,
     reasoningDelta,
     toolInputStarted,
@@ -78,6 +79,7 @@ AgentEventType agentEventType(string name)
         case "session.step.streamed": return AgentEventType.stepStreamed;
         case "session.step.ended": return AgentEventType.stepEnded;
         case "session.step.failed": return AgentEventType.stepFailed;
+        case "session.retry": return AgentEventType.retrying;
         case "session.text.delta": return AgentEventType.textDelta;
         case "session.reasoning.delta": return AgentEventType.reasoningDelta;
         case "session.tool.input.started": return AgentEventType.toolInputStarted;
@@ -387,6 +389,13 @@ bool projectAgentEvent(AgentEvent event, ref AgentMessage[] messages,
         case AgentEventType.executionSucceeded:
         case AgentEventType.sessionIdle:
             status = "Agent ready";
+            return true;
+
+        case AgentEventType.retrying:
+            appendMessage(messages, AgentRole.status,
+                          event.detail.length ? event.detail : "Retrying the request",
+                          "retry:" ~ event.id);
+            status = "Retrying...";
             return true;
 
         case AgentEventType.executionFailed:

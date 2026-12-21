@@ -349,6 +349,7 @@ private final class AgentCoreWorkerState
                 case AgentEventType.stepStreamed:
                 case AgentEventType.stepEnded:
                 case AgentEventType.stepFailed:
+                case AgentEventType.retrying:
                 case AgentEventType.reasoningDelta:
                 case AgentEventType.toolInputStarted:
                 case AgentEventType.toolInputDelta:
@@ -1538,6 +1539,7 @@ final class AgentBridge
                 case AgentEventType.stepStreamed:
                 case AgentEventType.stepEnded:
                 case AgentEventType.stepFailed:
+                case AgentEventType.retrying:
                 case AgentEventType.textDelta:
                 case AgentEventType.reasoningDelta:
                 case AgentEventType.toolInputStarted:

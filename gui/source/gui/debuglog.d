@@ -102,6 +102,10 @@ string[] initDebug(string[] args)
     version (Posix)
     {
         g_mainThread = pthread_self();
+        // A write to a closed pipe or socket (the agent's HTTP connection, a
+        // compiler's output, a terminal that went away) must fail with EPIPE
+        // and be handled by the caller, not kill the whole program.
+        signal(SIGPIPE, SIG_IGN);
         installCrashHandlers();
     }
     installAssertHandler();

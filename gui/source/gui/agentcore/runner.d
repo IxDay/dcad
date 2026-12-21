@@ -26,7 +26,10 @@ import gui.agentcore.schema : AgentFinishReason, agentBoolField, agentField,
                               agentStringField;
 import gui.agentcore.sse : AgentSSEEvent, AgentSSEParser;
 import gui.agentcore.tools : AgentToolRegistry;
-import gui.agentcore.transport : AgentHTTPRequest, AgentTransport;
+import gui.agentcore.transport : AgentHTTPRequest, AgentHTTPResult, AgentTransport;
+import core.thread : Thread;
+import core.time : msecs;
+import std.conv : to;
 
 alias AgentPermissionApprover = bool delegate(AgentPermissionRequest request);
 
@@ -109,6 +112,17 @@ private struct PendingToolCall
     string id;
     string name;
     string arguments;
+}
+
+/// A failure worth retrying: no HTTP answer at all (connection reset, broken
+/// pipe, timeout, DNS) or a rate-limit / server-side status.
+private bool isTransientFailure(AgentHTTPResult r, string body)
+{
+    // A spent free quota does not come back by asking again.
+    if (body.canFind("FreeUsageLimitError") || body.canFind("Free usage limit"))
+        return false;
+    if (r.status == 0) return r.error != "cancelled";
+    return r.status == 408 || r.status == 429 || r.status >= 500;
 }
 
 final class AgentSessionRunner
@@ -231,8 +245,11 @@ final class AgentSessionRunner
             string accumulatedReasoning;
             string errorBody;
 
+            bool sawData;
+
             void consumeData(string data)
             {
+                sawData = true;
                 if (isAgentStreamDone(data)) return;
                 auto chunk = parseChatCompletionChunk(data);
 
@@ -289,7 +306,40 @@ final class AgentSessionRunner
                     if (parsed.data.length) consumeData(parsed.data);
             }
 
-            auto result = transport.stream(request, &consumeChunk, &isCancelled);
+            // Transient failures (dropped connection, broken pipe, timeout,
+            // 429, 5xx) are retried with a growing delay, as long as no
+            // streamed data reached the transcript yet (a half-delivered
+            // answer cannot be replayed). Each retry is shown to the user.
+            enum maxAttempts = 4;
+            AgentHTTPResult result;
+            foreach (attempt; 1 .. maxAttempts + 1)
+            {
+                result = transport.stream(request, &consumeChunk, &isCancelled);
+                if (isCancelled()) return interrupted(emit);
+                if (result.ok || sawData || attempt == maxAttempts
+                    || !isTransientFailure(result, errorBody))
+                    break;
+
+                immutable waitSeconds = 2 << (attempt - 1);   // 2, 4, 8
+                immutable why = result.error.length ? result.error
+                    : "HTTP " ~ result.status.to!string;
+                dlog("model request failed (%s), retry %d/%d in %ds", why,
+                     attempt, maxAttempts - 1, waitSeconds);
+                JSONValue[string] retryObj = baseDataObject();
+                retryObj["message"] = JSONValue(format(
+                    "Connection problem (%s). Retrying in %ds (attempt %d of %d)...",
+                    why, waitSeconds, attempt + 1, maxAttempts));
+                retryObj["id"] = JSONValue(format("retry-%d-%d", step, attempt));
+                emit(event("session.retry", JSONValue(retryObj)));
+
+                foreach (_; 0 .. waitSeconds * 10)
+                {
+                    if (isCancelled()) return interrupted(emit);
+                    Thread.sleep(100.msecs);
+                }
+                parser = new AgentSSEParser();
+                errorBody = null;
+            }
             if (isCancelled()) return interrupted(emit);
 
             if (!result.ok)
