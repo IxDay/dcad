@@ -25,6 +25,26 @@ alias AgentSubagentRunner = string delegate(string prompt, string activeFile,
                                             scope void delegate(AgentEvent) emit,
                                             scope bool delegate() cancelled);
 
+/// Code intelligence provider (the D language server). Lives behind an
+/// interface so the agent core does not depend on the GUI's LSP bridge.
+interface AgentCodeIntel
+{
+    /// `kind`: diagnostics | definition | references | hover | symbols.
+    /// `line` and `column` are 1-based; 0 means "not given". Returns text for
+    /// the model; errors are plain sentences, never exceptions.
+    string query(string kind, string file, long line, long column,
+                 string symbol, string text, string projectRoot);
+}
+
+private __gshared AgentCodeIntel g_codeIntel;
+
+/// Install the provider before agent sessions start. Registries created
+/// afterwards expose the `lsp_*` tools.
+void setAgentCodeIntel(AgentCodeIntel provider)
+{
+    g_codeIntel = provider;
+}
+
 interface AgentTool
 {
     string name();
@@ -472,6 +492,78 @@ private final class AgentSubagentTool : AgentTool
     }
 }
 
+private JSONValue lspSchema(bool needsFile, string extra)
+{
+    JSONValue[string] properties;
+    void add(string name, string type, string description)
+    {
+        JSONValue[string] field;
+        field["type"] = JSONValue(type);
+        field["description"] = JSONValue(description);
+        properties[name] = JSONValue(field);
+    }
+    add("file", "string", "Project-relative path of a .d file");
+    if (extra.length >= 8 && extra[0 .. 8] == "position")
+    {
+        add("line", "integer", "1-based line number");
+        add("symbol", "string",
+            "Identifier on that line (preferred over column)");
+        add("column", "integer", "1-based column, if no symbol is given");
+    }
+    else if (extra == "query")
+        add("query", "string", "Symbol name to search the whole project for");
+    JSONValue[string] schema;
+    schema["type"] = JSONValue("object");
+    schema["properties"] = JSONValue(properties);
+    if (needsFile)
+        schema["required"] = JSONValue([JSONValue("file")]);
+    return JSONValue(schema);
+}
+
+private final class AgentLspTool : AgentTool
+{
+    private string toolName, toolDescription, kind, schemaKind;
+    private bool needsFile;
+
+    this(string name, string description, string kind, bool needsFile,
+         string schemaKind)
+    {
+        this.toolName = name;
+        this.toolDescription = description;
+        this.kind = kind;
+        this.needsFile = needsFile;
+        this.schemaKind = schemaKind;
+    }
+
+    string name() { return toolName; }
+    string description() { return toolDescription; }
+    JSONValue inputSchema() { return lspSchema(needsFile, schemaKind); }
+
+    JSONValue execute(JSONValue input, string projectRoot, bool delegate() cancelled,
+                      AgentChangeRecorder recorder = null,
+                      scope void delegate(string) progress = null)
+    {
+        if (wasCancelled(cancelled)) return textResult("cancelled", true);
+        if (g_codeIntel is null)
+            return textResult("the D language server is not available", true);
+        try
+        {
+            auto file = pathField(input);
+            if (needsFile && !file.length)
+                return textResult("missing file", true);
+            if (file.length) resolveProjectPath(projectRoot, file);   // stays inside
+            immutable line = cast(long) agentUnsignedField(input, "line");
+            immutable column = cast(long) agentUnsignedField(input, "column");
+            auto text = g_codeIntel.query(kind, file, line, column,
+                agentStringField(input, "symbol"),
+                agentStringField(input, "query"), projectRoot);
+            immutable failed = text.length >= 6 && text[0 .. 6] == "error:";
+            return textResult(text, failed);
+        }
+        catch (Exception e) return textResult(e.msg, true);
+    }
+}
+
 final class AgentToolRegistry
 {
     private AgentTool[string] tools;
@@ -485,6 +577,28 @@ final class AgentToolRegistry
         register(new AgentGrepTool);
         register(new AgentShellTool);
         register(new AgentSubagentTool(subagentRunner));
+        if (g_codeIntel !is null)
+        {
+            register(new AgentLspTool("lsp_diagnostics",
+                "Compiler/language-server errors and warnings for a D file "
+                ~ "(or all analysed files when file is omitted). Faster than "
+                ~ "rebuilding; use it after editing.",
+                "diagnostics", false, "file"));
+            register(new AgentLspTool("lsp_definition",
+                "Find where a D symbol is defined (file:line:column plus the "
+                ~ "source line). Give file, line and the symbol on that line.",
+                "definition", true, "position"));
+            register(new AgentLspTool("lsp_references",
+                "Find every use of a D symbol across the project.",
+                "references", true, "position"));
+            register(new AgentLspTool("lsp_hover",
+                "Type and documentation of the D symbol at a position.",
+                "hover", true, "position"));
+            register(new AgentLspTool("lsp_symbols",
+                "List the declarations in a D file (give file), or search "
+                ~ "the project for a symbol by name (give query).",
+                "symbols", false, "query"));
+        }
     }
 
     void register(AgentTool tool)

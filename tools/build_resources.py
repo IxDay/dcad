@@ -659,6 +659,31 @@ def macos_toolchain(stage):
     return (tool / "bin" / "ldc2").is_file()
 
 
+def stage_serve_d(stage):
+    """Ship the D language server next to the app when it is available.
+    The editor and the agent's lsp_* tools use it; without it the app keeps
+    compiler diagnostics only."""
+    # DCD answers completion/hover/definition; serve-d finds it beside itself.
+    for dcd in ("dcd-server", "dcd-client"):
+        dname = dcd + (".exe" if WINDOWS else "")
+        if (ROOT / dname).is_file():
+            shutil.copy2(ROOT / dname, stage / dname)
+            (stage / dname).chmod(0o755)
+    name = "serve-d.exe" if WINDOWS else "serve-d"
+    candidates = [os.environ.get("DCAD_SERVE_D", ""), str(ROOT / name),
+                  shutil.which("serve-d") or ""]
+    for c in candidates:
+        if c and Path(c).is_file():
+            dest = stage / name
+            shutil.copy2(c, dest)
+            dest.chmod(0o755)
+            print("  STAGE serve-d from " + c, flush=True)
+            return True
+    print("  NOTE serve-d not found: the release will have no language server",
+          flush=True)
+    return False
+
+
 def main():
     BUILD.mkdir(parents=True, exist_ok=True)
     embedded = os.environ.get("DCAD_EMBED_RESOURCES") == "1"
@@ -729,6 +754,8 @@ def main():
             elif os.environ.get("DCAD_EMBED_SYSTEM_LIBS") != "0":
                 has_libs = linux_libraries(stage)
             print("  STAGE platform libraries done", flush=True)
+
+            stage_serve_d(stage)
 
             # `stage` already mirrors the payload root (it contains lib/).
             # Prefixing another "lib/" would produce lib/lib/*.dll, which the

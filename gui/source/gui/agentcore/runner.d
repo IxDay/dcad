@@ -89,7 +89,10 @@ private string agentBasePrompt(string projectRoot)
         ~ "exported models go in out/. Every subdirectory is an element: give "
         ~ "its assembly.d a `NamedPart[] dcadParts()` (and optionally "
         ~ "`Shape build()`) so it can be run on its own and its parts "
-        ~ "get dimensions."
+        ~ "get dimensions. When lsp_* tools are available, use them instead "
+        ~ "of guessing or rebuilding: lsp_diagnostics after every edit, "
+        ~ "lsp_definition / lsp_references / lsp_hover / lsp_symbols to "
+        ~ "navigate D code."
         ~ "\n\nHere is some useful information about the environment you "
         ~ "are running in:\n<env>\n  Working directory: " ~ projectRoot
         ~ "\n  Workspace root folder: " ~ projectRoot

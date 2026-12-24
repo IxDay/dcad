@@ -140,6 +140,35 @@ int main(string[] args)
     // worker thread `count` times, each with a fresh compile (a comment is
     // appended to the source), the way repeated agent turns do. Any crash
     // shows up as a crash report; a run that returns an error is printed.
+    // `--lsp <project> <file> <line> <symbol>`: run the agent's language-server
+    // tools against a real serve-d (DCAD_LSP_EXECUTABLE or ./serve-d).
+    if (args.length >= 6 && args[1] == "--lsp")
+    {
+        import gui.lsp.agent_tools : LspCodeIntel;
+        immutable projectDir = absolutePath(args[2]);
+        auto bridge = new DLspBridge();
+        if (!bridge.start(projectDir))
+        {
+            writeln("LSP unavailable: ", bridge.status);
+            return 2;
+        }
+        auto intel = new LspCodeIntel(bridge);
+        immutable file = args[3];
+        immutable line = args[4].to!long;
+        foreach (kind; ["diagnostics", "symbols", "hover", "definition", "references"])
+        {
+            writeln("== ", kind);
+            writeln(intel.query(kind, file, line, 0, args[5], "", projectDir));
+        }
+        Thread.sleep(dur!"seconds"(8));
+        writeln("== all diagnostics after waiting");
+        writeln(intel.query("diagnostics", "", 0, 0, "", "", projectDir));
+        writeln("== workspace symbols for ", args[5]);
+        writeln(intel.query("symbols", "", 0, 0, "", args[5], projectDir));
+        bridge.shutdown();
+        return 0;
+    }
+
     if (args.length >= 5 && args[1] == "--stress")
     {
         import gui.script_job : ScriptJobRunner, JobDone;
@@ -1536,6 +1565,22 @@ int main(string[] args)
     {
         stderr.writeln("LSP completion decoding failed");
         return 1;
+    }
+
+    {
+        import gui.lsp.protocol : parseLspHover, parseLspLocations, parseLspSymbols;
+        auto def = parseJSON(`{"result":[{"targetUri":"file:///p/a.d","targetSelectionRange":{"start":{"line":4,"character":2}}}]}`);
+        auto locs = parseLspLocations(def);
+        auto hov = parseJSON(`{"result":{"contents":[{"value":"int f()"},"doc"]}}`);
+        auto syms = parseJSON(`{"result":[{"name":"S","kind":23,"children":[{"name":"x","kind":8,"selectionRange":{"start":{"line":1,"character":4}}}],"selectionRange":{"start":{"line":0,"character":7}}}]}`);
+        auto parsed = parseLspSymbols(syms, "/p/a.d");
+        if (locs.length != 1 || locs[0].path != "/p/a.d" || locs[0].line != 4
+            || parseLspHover(hov) != "int f()\ndoc" || parsed.length != 2
+            || parsed[0].kind != "struct" || parsed[1].container != "S")
+        {
+            stderr.writeln("LSP location/hover/symbol decoding failed");
+            return 1;
+        }
     }
 
     auto lspChannel = new LspMemoryChannel();

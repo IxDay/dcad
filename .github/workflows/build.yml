@@ -145,6 +145,26 @@ jobs:
           echo 'C:\dcad\occt\bin' >> "$GITHUB_PATH"
           echo "DCAD_OCCT_INCLUDE=C:/dcad/occt/include/opencascade" >> "$GITHUB_ENV"
 
+      # The D language server for the editor and the agent's lsp_* tools. It is
+      # staged next to the app; a failure here must not block the release (the
+      # app falls back to compiler diagnostics when serve-d is missing).
+      - name: Build serve-d
+        continue-on-error: true
+        shell: bash
+        run: |
+          dub fetch serve-d --version=0.9.1
+          (cd "$HOME/.dub/packages/serve-d/0.9.1/serve-d" 2>/dev/null \
+            || cd "$LOCALAPPDATA/dub/packages/serve-d/0.9.1/serve-d"
+           dub build -b release --compiler=ldc2
+           exe=serve-d; [ -f serve-d.exe ] && exe=serve-d.exe
+           cp "$exe" "$GITHUB_WORKSPACE/$exe")
+          dub fetch dcd --version=0.19.4
+          (cd "$HOME/.dub/packages/dcd/0.19.4/dcd" 2>/dev/null \
+            || cd "$LOCALAPPDATA/dub/packages/dcd/0.19.4/dcd"
+           dub build -b release --compiler=ldc2 -c server
+           dub build -b release --compiler=ldc2 -c client
+           cp bin/dcd-server* bin/dcd-client* "$GITHUB_WORKSPACE/")
+
       # tests/run.sh also relocates the macOS GUI and builds/verifies the
       # self-extracting launcher whenever DCAD_EMBED_RESOURCES=1. The launcher
       # itself links no OCCT/GLFW: everything the GUI needs is in that one

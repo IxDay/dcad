@@ -341,6 +341,11 @@ private:
     float[4][] partColors;   // rgb + 1 when the part has its own material
     float[4] meshColor = noMaterial;   // colour of the single (non-part) mesh
     int highlightPart = -1;
+    // Part under the mouse, read back from the id pass.
+    bool pickRequested;
+    float pickU, pickV;
+    int pickedPart = -1;
+    bool idPassDone;
     // Contact-shadow pass (parts only).
     uint idFbo, idTex, idDepthRb, postFbo, postTex, quadVbo;
     uint idProgram, postProgram, edgeProgram;
@@ -732,6 +737,18 @@ public:
     /// Index of the assembly part highlighted from the parts list (-1 = none).
     void setHighlightPart(int i) { highlightPart = i; }
 
+    /// Ask for the part under a point of the canvas on the next render
+    /// (u: 0 = left .. 1 = right, v: 0 = top .. 1 = bottom).
+    void requestPick(float u, float v)
+    {
+        pickRequested = true;
+        pickU = u;
+        pickV = v;
+    }
+
+    /// Part index found by the last render's pick, or -1.
+    int pickedPartIndex() const { return pickedPart; }
+
     /// Per-part material colours (rgb plus 1 = use it, 0 = shader default).
     void setPartColors(float[4][] colors) { partColors = colors.dup; }
 
@@ -761,6 +778,8 @@ public:
             fitPending = false;
         }
         postActive = false;
+        idPassDone = false;
+        pickedPart = -1;
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glViewport(0, 0, width, height);
         // OpenSCAD-style near-white canvas.
@@ -834,6 +853,26 @@ public:
                 immutable nearV = max(distance * 0.02f, 0.5f);
                 renderContactShadows(proj, view, nearV, far_);
             }
+
+            if (pickRequested && mesh.vertexCount == 0 && partMeshes.length > 0
+                && idProgram != 0)
+            {
+                if (!idPassDone) renderIdPass(proj, view);
+                int px = cast(int)(pickU * width);
+                int py = cast(int)((1.0f - pickV) * height);
+                if (px >= 0 && px < width && py >= 0 && py < height)
+                {
+                    ubyte[4] pixel;
+                    glBindFramebuffer(GL_FRAMEBUFFER, idFbo);
+                    glReadPixels(px, py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                                 pixel.ptr);
+                    if (pixel[3] != 0 && pixel[0] != 0)
+                        pickedPart = pixel[0] - 1;
+                }
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                glViewport(0, 0, width, height);
+            }
+            pickRequested = false;
         }
 
         if (diagnosticsEnabled && !diagnosticsDone)
@@ -990,11 +1029,9 @@ private:
         glDisableVertexAttribArray(0);
     }
 
-    /// Draw the id pass and composite the shadowed image into postTex.
-    void renderContactShadows(ref Mat4 proj, ref Mat4 view, float nearV,
-                              float farV)
+    /// Flat id + depth per part into the id framebuffer.
+    void renderIdPass(ref Mat4 proj, ref Mat4 view)
     {
-        // Pass 1: flat id + depth per part.
         glBindFramebuffer(GL_FRAMEBUFFER, idFbo);
         glViewport(0, 0, width, height);
         glClearColor(0, 0, 0, 0);
@@ -1014,6 +1051,15 @@ private:
             glDrawArrays(GL_TRIANGLES, 0, p.vertexCount);
         }
         glDisableVertexAttribArray(idPosLoc);
+
+        idPassDone = true;
+    }
+
+    /// Draw the id pass and composite the shadowed image into postTex.
+    void renderContactShadows(ref Mat4 proj, ref Mat4 view, float nearV,
+                              float farV)
+    {
+        if (!idPassDone) renderIdPass(proj, view);
 
         // Pass 2: scene colour darkened next to neighbouring parts.
         glBindFramebuffer(GL_FRAMEBUFFER, postFbo);

@@ -28,7 +28,7 @@ import std.conv : to;
 import std.math : abs, cos, exp, sqrt;
 import std.process : environment;
 import core.thread.osthread : Thread;
-import core.time : dur;
+import core.time : dur, MonoTime;
 
 import gui.agent : AgentBridge, AgentRole, PromptHistory, agentModelName,
                    agentToolSentence,
@@ -52,6 +52,8 @@ import gui.dimensions : Element, Box, Gap, gapsBetween, union_, size, formatMm, 
 import dcad.occt.topology : dcad_bbox;
 import gui.export_glb : exportGlb, chooseSaveGlb, chooseSaveFile, GlbOptions;
 import gui.export_svg : exportSvg;
+import gui.agentcore.tools : setAgentCodeIntel;
+import gui.lsp.agent_tools : LspCodeIntel;
 import gui.lsp.bridge : DLspBridge, LspSnapshot;
 import gui.lsp.protocol : LspDiagnostic;
 import gui.viewport : Viewport, ShaderMode, noMaterial;
@@ -131,11 +133,9 @@ extern(C) void dcad_export_menu_callback(int format)
 private enum string defaultProjectDir = "samples/coffee-table";
 // Layout values are authored at 100% and multiplied by the display scale.
 private enum float sidebarWidthBase = 220f;
-private enum float partsOverlayWidthBase = 170f;
 private enum float iconSizeBase = 18f;
 private float uiScale = 1f;
 private float sidebarWidth = sidebarWidthBase;
-private float partsOverlayWidth = partsOverlayWidthBase;
 private float iconSize = iconSizeBase;
 
 private float px(float value)
@@ -839,7 +839,6 @@ void guiMain(string[] args)
         {
             uiScale = clamped;
             sidebarWidth = px(sidebarWidthBase);
-            partsOverlayWidth = px(partsOverlayWidthBase);
             iconSize = px(iconSizeBase);
             dcad_gui_set_scale(uiScale);
             if (imguiReady) dcad_gui_apply_light_theme();
@@ -878,9 +877,16 @@ void guiMain(string[] args)
     auto lsp = new DLspBridge();
     scope(exit) lsp.shutdown();
     lsp.start(projectRoot);
+    setAgentCodeIntel(new LspCodeIntel(lsp));
     auto lspText = readText(buildPath(projectRoot, currentFile));
     lsp.openDocument(currentFile, lspText);
     LspSnapshot lspSnapshot;
+    // Editor hover / Cmd-Ctrl-click navigation state.
+    int hoverLastLine = -1, hoverLastIndex = -1;
+    MonoTime hoverSince;
+    bool hoverAsked;
+    ulong definitionSeenSeq;
+    bool definitionPending;
 
     // Hot-load artefacts live in the system temp dir, never in the repo.
     immutable workDir = buildPath(tempDir(), "dcad-gui-" ~ processId.to!string);
@@ -1672,7 +1678,7 @@ void guiMain(string[] args)
     bool hasAnimation;
     bool showDims;                // "Dimensions" overlay toggle
     Element[] dimElements;        // element boxes at rest, for the overlay
-    int hoverDimPart = -1;        // part hovered in the list last frame
+    int hoverDimPart = -1;        // part under the mouse (picked in the render)
     AngleMark[] hoverAngles;      // non-right angles of that part (rest pose)
     int hoverAnglesPart = -2;
     double[] poseOffsets;         // current per-part offsets (3 per part)
@@ -2297,6 +2303,80 @@ void guiMain(string[] args)
                 if (dcad_textedit_text_changed(editor) != 0)
                     lsp.changeDocument(currentFile,
                         fromStringz(dcad_textedit_get_text(editor)).idup);
+
+                // Language-server hover (mouse at rest over code) and
+                // go-to-definition (Cmd/Ctrl-click).
+                {
+                    int hl, hi;
+                    if (dcad_textedit_hover(editor, &hl, &hi) != 0
+                        && dcad_gui_mouse_down(mouseLeft) == 0)
+                    {
+                        if (hl != hoverLastLine || hi != hoverLastIndex)
+                        {
+                            hoverLastLine = hl;
+                            hoverLastIndex = hi;
+                            hoverSince = MonoTime.currTime;
+                            hoverAsked = false;
+                        }
+                        else if (!hoverAsked && (MonoTime.currTime - hoverSince)
+                                 > dur!"msecs"(450))
+                        {
+                            hoverAsked = true;
+                            lsp.requestHover(currentFile, hl, hi);
+                        }
+                        if (lspSnapshot.hoverLine == hl
+                            && lspSnapshot.hoverCharacter == hi
+                            && lspSnapshot.hoverText.length
+                            && (MonoTime.currTime - hoverSince) > dur!"msecs"(450))
+                        {
+                            auto tip = lspSnapshot.hoverText;
+                            if (tip.length > 700) tip = tip[0 .. 700] ~ "...";
+                            dcad_gui_set_item_tooltip(tip.toStringz);
+                        }
+                    }
+                    else
+                        hoverLastLine = -1;
+
+                    if (dcad_textedit_ctrl_clicked(editor) != 0)
+                    {
+                        int cl, ci;
+                        if (dcad_textedit_hover(editor, &cl, &ci) != 0)
+                        {
+                            definitionSeenSeq = lspSnapshot.definitionSeq;
+                            definitionPending = true;
+                            lsp.requestDefinition(currentFile, cl, ci);
+                            status = "Looking up definition...";
+                        }
+                    }
+                    if (definitionPending
+                        && lspSnapshot.definitionSeq != definitionSeenSeq)
+                    {
+                        definitionPending = false;
+                        if (!lspSnapshot.definitions.length)
+                            status = "No definition found";
+                        else
+                        {
+                            auto target = lspSnapshot.definitions[0];
+                            immutable here = absolutePath(
+                                buildPath(projectRoot, currentFile));
+                            immutable rel = relativePath(target.path,
+                                                         absolutePath(projectRoot));
+                            if (target.path == here)
+                                dcad_textedit_goto(editor,
+                                    cast(int) target.line,
+                                    cast(int) target.character);
+                            else if (!rel.startsWith("..") && exists(target.path))
+                            {
+                                openProjectFile(rel, target.path);
+                                dcad_textedit_goto(editor, cast(int) target.line,
+                                                   cast(int) target.character);
+                            }
+                            else
+                                status = format("Definition is outside the project: %s:%d",
+                                                target.path, target.line + 1);
+                        }
+                    }
+                }
                 if (dcad_gui_is_item_active() != 0 &&
                     dcad_gui_key_chord_pressed(modCtrl | keySpace) != 0)
                 {
@@ -3103,22 +3183,6 @@ void guiMain(string[] args)
             immutable remaining = (y + h - px(8)) - cursorY;
             immutable imgH = remaining > px(80) ? remaining : px(80);
 
-            // The parts overlay and the timeline own their mouse area; don't
-            // let a click there also orbit the camera.
-            if (hasAnimation)
-            {
-                immutable rowH = px(19);
-                immutable startX = cursorX + imgW - partsOverlayWidth
-                                   - px(6) - px(3);
-                immutable startY = cursorY + px(6) - px(2);
-                float mx, my;
-                dcad_gui_get_mouse_pos(&mx, &my);
-                if (mx >= startX && mx <= startX + partsOverlayWidth &&
-                    my >= startY &&
-                    my < startY + cast(float) host.animPartCount() * rowH)
-                    uiCaptured = true;
-            }
-
             // Camera interaction: left drag orbit, right/middle drag pan, wheel zoom.
             if (dcad_gui_is_window_hovered() && !uiCaptured)
             {
@@ -3141,7 +3205,9 @@ void guiMain(string[] args)
             if (hasAnimation && !jobs.busy)
             {
                 immutable cycle = cycleSeconds();
-                if (animPlaying)
+                // Resting the mouse on a piece freezes the animation so it can
+                // be read; it carries on when the mouse leaves.
+                if (animPlaying && hoverDimPart < 0)
                     animTime += now - lastFrameTime;
                 while (animTime >= cycle)
                     animTime -= cycle;
@@ -3154,7 +3220,32 @@ void guiMain(string[] args)
             // Render the FBO at the panel's pixel size, then display it.
             immutable pw = cast(int)(imgW * 2);
             immutable ph = cast(int)(imgH * 2);
+            {
+                float pmx, pmy;
+                dcad_gui_get_mouse_pos(&pmx, &pmy);
+                immutable u = (pmx - cursorX) / imgW;
+                immutable v = (pmy - cursorY) / imgH;
+                if (dimElements.length && dcad_gui_is_window_hovered() && !uiCaptured
+                    && u >= 0 && u <= 1 && v >= 0 && v <= 1
+                    && !dcad_gui_mouse_down(mouseLeft)
+                    && !dcad_gui_mouse_down(mouseMiddle)
+                    && !dcad_gui_mouse_down(mouseRight))
+                    viewport.requestPick(u, v);
+            }
+            // Debug aid: DCAD_DEBUG_PICK=u,v probes the pick at a canvas point.
+            immutable probe = environment.get("DCAD_DEBUG_PICK", "");
+            if (probe.length && dimElements.length)
+            {
+                auto uv = probe.split(",");
+                if (uv.length == 2)
+                    viewport.requestPick(uv[0].to!float, uv[1].to!float);
+            }
             viewport.render(pw, ph);
+            if (probe.length && dimElements.length)
+                dlog("pick probe %s -> part %d", probe, viewport.pickedPartIndex());
+            hoveredPart = viewport.pickedPartIndex();
+            hoverDimPart = hoveredPart;
+            viewport.setHighlightPart(hoveredPart);
             dcad_gui_image(viewport.textureID(), imgW, imgH);
 
             // Axis names stay in screen space so they remain readable while
@@ -3372,60 +3463,6 @@ void guiMain(string[] args)
                 }
             }
 
-            // Parts list: a transparent overlay on the render, with no pane,
-            // border or background. Hovering a row highlights that part.
-            if (hasAnimation)
-            {
-                immutable rowH = px(19);
-                immutable startX = cursorX + imgW - partsOverlayWidth - px(6);
-                immutable startY = cursorY + px(6);
-                foreach (i; 0 .. host.animPartCount())
-                {
-                    auto name = host.animPartName(cast(int) i);
-                    if (name is null || !name.length)
-                        name = "Part " ~ (i + 1).to!string;
-                    immutable rowY = startY + cast(float) i * rowH;
-
-                    dcad_gui_set_cursor_screen_pos(startX, rowY);
-                    dcad_gui_icon_image(iconTexture(iconCube), px(14), px(14));
-                    dcad_gui_set_cursor_screen_pos(startX + px(18), rowY);
-                    dcad_gui_text(name.toStringz);
-
-                    dcad_gui_set_cursor_screen_pos(startX - px(3),
-                                                   rowY - px(2));
-                    auto ident = host.animPartId(cast(int) i);
-                    auto rel = partSourceFile(ident, projectRoot);
-                    if (rel is null) rel = partSourceFile(name, projectRoot);
-                    if (dcad_gui_invisible_button(
-                            ("##part" ~ i.to!string).toStringz,
-                            partsOverlayWidth, rowH) != 0 && rel !is null)
-                    {
-                        try
-                        {
-                            auto partText = readText(buildPath(projectRoot, rel));
-                            lsp.closeDocument(currentFile);
-                            dcad_textedit_set_text(editor, partText.toStringz);
-                            currentFile = rel;
-                            lsp.openDocument(rel, partText);
-                            status = "Opened " ~ rel;
-                            updateTitle();
-                        }
-                        catch (Exception)
-                        {
-                            status = "Cannot open " ~ rel;
-                        }
-                    }
-                    if (dcad_gui_is_item_hovered())
-                    {
-                        hoveredPart = cast(int) i;
-                        dcad_gui_set_item_tooltip(rel is null
-                            ? ("Highlight " ~ name).toStringz
-                            : ("Open " ~ rel).toStringz);
-                    }
-                }
-            }
-            viewport.setHighlightPart(hoveredPart);
-            hoverDimPart = hoveredPart;
         }
         dcad_gui_end();
 

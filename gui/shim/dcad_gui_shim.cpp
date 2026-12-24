@@ -1567,6 +1567,22 @@ extern "C" void dcad_textedit_cursor(void* ed, int* line, int* column)
     if (line != nullptr) *line = position.mLine;
     if (column != nullptr) *column = position.mColumn;
 }
+extern "C" int dcad_textedit_hover(void* ed, int* line, int* index)
+{
+    return static_cast<TextEditor*>(ed)->HoverCharacter(line, index) ? 1 : 0;
+}
+extern "C" int dcad_textedit_ctrl_clicked(void* ed)
+{
+    return static_cast<TextEditor*>(ed)->ConsumeCtrlClick() ? 1 : 0;
+}
+extern "C" void dcad_textedit_goto(void* ed, int line, int index)
+{
+    static_cast<TextEditor*>(ed)->GotoCharacter(line, index);
+}
+extern "C" int dcad_textedit_cursor_index(void* ed)
+{
+    return static_cast<TextEditor*>(ed)->CursorCharacterIndex();
+}
 extern "C" void dcad_textedit_insert_text(void* ed, const char* text)
 {
     if (text != nullptr) static_cast<TextEditor*>(ed)->InsertText(text);

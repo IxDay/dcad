@@ -215,6 +215,13 @@ public:
 	bool IsColorizerEnabled() const { return mColorizerEnabled; }
 	void SetColorizerEnable(bool aValue);
 
+	// dcad: mouse hover / Cmd-Ctrl-click support for the language server.
+	// Valid for the frame in which Render() last ran.
+	bool HoverCharacter(int* aLine, int* aCharIndex) const;
+	bool ConsumeCtrlClick();
+	void GotoCharacter(int aLine, int aCharIndex);
+	int CursorCharacterIndex() const;
+
 	Coordinates GetCursorPosition() const { return GetActualCursorCoordinates(); }
 	void SetCursorPosition(const Coordinates& aPosition);
 
@@ -361,6 +368,9 @@ private:
 	bool mScrollToCursor;
 	bool mScrollToTop;
 	bool mTextChanged;
+	bool mHoverValid = false;
+	Coordinates mHoverCoords;
+	bool mCtrlClicked = false;
 	bool mColorizerEnabled;
 	float mTextStart;                   // position (in pixels) where a code line starts relative to the left of the TextEditor.
 	int  mLeftMargin;

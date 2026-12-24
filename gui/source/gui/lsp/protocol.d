@@ -37,6 +37,21 @@ struct LspDiagnostic
     string message;
 }
 
+struct LspLocation
+{
+    string path;
+    long line;       /// 0-based
+    long character;  /// 0-based
+}
+
+struct LspSymbol
+{
+    string name;
+    string kind;
+    string container;
+    LspLocation location;
+}
+
 struct LspCompletionItem
 {
     string label;
@@ -186,6 +201,10 @@ JSONValue lspInitialize(long id, string rootURI)
 {
     JSONValue[string] workspace;
     JSONValue[string] textDocument;
+    // Plain-text hover keeps the reply readable in a tooltip and for the agent.
+    JSONValue[string] hover;
+    hover["contentFormat"] = JSONValue([JSONValue("plaintext")]);
+    textDocument["hover"] = JSONValue(hover);
     JSONValue[string] capabilities;
     capabilities["workspace"] = JSONValue(workspace);
     capabilities["textDocument"] = JSONValue(textDocument);
@@ -368,4 +387,194 @@ LspCompletionItem[] parseLspCompletions(JSONValue message)
         if (result.length >= 64) break;
     }
     return result;
+}
+
+/// A position request (`textDocument/definition`, `hover`, `references`, ...).
+JSONValue lspPositionRequest(long id, string method, string uri,
+                             LspPosition position, bool withReferenceContext = false)
+{
+    JSONValue[string] item;
+    item["uri"] = JSONValue(uri);
+    JSONValue[string] pos;
+    pos["line"] = JSONValue(position.line);
+    pos["character"] = JSONValue(position.character);
+    JSONValue[string] params;
+    params["textDocument"] = JSONValue(item);
+    params["position"] = JSONValue(pos);
+    if (withReferenceContext)
+    {
+        JSONValue[string] context;
+        context["includeDeclaration"] = JSONValue(true);
+        params["context"] = JSONValue(context);
+    }
+    JSONValue[string] message;
+    message["jsonrpc"] = JSONValue("2.0");
+    message["id"] = JSONValue(id);
+    message["method"] = JSONValue(method);
+    message["params"] = JSONValue(params);
+    return JSONValue(message);
+}
+
+JSONValue lspDocumentSymbolRequest(long id, string uri)
+{
+    JSONValue[string] item;
+    item["uri"] = JSONValue(uri);
+    JSONValue[string] params;
+    params["textDocument"] = JSONValue(item);
+    JSONValue[string] message;
+    message["jsonrpc"] = JSONValue("2.0");
+    message["id"] = JSONValue(id);
+    message["method"] = JSONValue("textDocument/documentSymbol");
+    message["params"] = JSONValue(params);
+    return JSONValue(message);
+}
+
+JSONValue lspWorkspaceSymbolRequest(long id, string query)
+{
+    JSONValue[string] params;
+    params["query"] = JSONValue(query);
+    JSONValue[string] message;
+    message["jsonrpc"] = JSONValue("2.0");
+    message["id"] = JSONValue(id);
+    message["method"] = JSONValue("workspace/symbol");
+    message["params"] = JSONValue(params);
+    return JSONValue(message);
+}
+
+private LspLocation locationFrom(JSONValue entry)
+{
+    LspLocation loc;
+    // Location {uri, range} or LocationLink {targetUri, targetSelectionRange}.
+    auto uri = agentStringField(entry, "uri");
+    auto range = agentField(entry, "range");
+    if (!uri.length)
+    {
+        uri = agentStringField(entry, "targetUri");
+        range = agentField(entry, "targetSelectionRange");
+        if (range.type == JSONType.null_)
+            range = agentField(entry, "targetRange");
+    }
+    auto start = agentField(range, "start");
+    loc.path = lspURIToPath(uri);
+    loc.line = cast(long) agentUnsignedField(start, "line");
+    loc.character = cast(long) agentUnsignedField(start, "character");
+    return loc;
+}
+
+/// `definition`, `declaration` and `references` results: null, one location or
+/// a list of locations / location links.
+LspLocation[] parseLspLocations(JSONValue message)
+{
+    LspLocation[] result;
+    auto value = agentField(message, "result");
+    if (value.type == JSONType.object)
+        value = JSONValue([value]);
+    if (value.type != JSONType.array) return result;
+    foreach (entry; value.array)
+    {
+        auto loc = locationFrom(entry);
+        if (loc.path.length) result ~= loc;
+        if (result.length >= 200) break;
+    }
+    return result;
+}
+
+/// `textDocument/hover`: a string, MarkupContent, MarkedString or an array of
+/// those. Returns plain text.
+string parseLspHover(JSONValue message)
+{
+    auto result = agentField(message, "result");
+    if (result.type == JSONType.null_) return null;
+    auto contents = agentField(result, "contents");
+
+    string textOf(JSONValue v)
+    {
+        if (v.type == JSONType.string) return v.str;
+        if (v.type == JSONType.object) return agentStringField(v, "value");
+        return null;
+    }
+    if (contents.type == JSONType.array)
+    {
+        string joined;
+        foreach (part; contents.array)
+        {
+            auto t = textOf(part);
+            if (!t.length) continue;
+            if (joined.length) joined ~= "\n";
+            joined ~= t;
+        }
+        return joined;
+    }
+    return textOf(contents);
+}
+
+private string symbolKindName(ulong kind)
+{
+    static immutable string[] names = [
+        "", "file", "module", "namespace", "package", "class", "method",
+        "property", "field", "constructor", "enum", "interface", "function",
+        "variable", "constant", "string", "number", "boolean", "array",
+        "object", "key", "null", "enum member", "struct", "event",
+        "operator", "type parameter"];
+    return kind < names.length ? names[cast(size_t) kind] : "symbol";
+}
+
+/// `documentSymbol` (flat SymbolInformation or nested DocumentSymbol) and
+/// `workspace/symbol` results.
+LspSymbol[] parseLspSymbols(JSONValue message, string documentPath = null)
+{
+    LspSymbol[] result;
+    auto value = agentField(message, "result");
+    if (value.type != JSONType.array) return result;
+
+    void walk(JSONValue list, string container)
+    {
+        foreach (entry; list.array)
+        {
+            if (result.length >= 300) return;
+            LspSymbol sym;
+            sym.name = agentStringField(entry, "name");
+            sym.kind = symbolKindName(agentUnsignedField(entry, "kind"));
+            sym.container = agentStringField(entry, "containerName");
+            if (!sym.container.length) sym.container = container;
+            auto location = agentField(entry, "location");
+            if (location.type == JSONType.object)
+                sym.location = locationFrom(location);
+            else
+            {
+                // Nested DocumentSymbol: selectionRange in the open document.
+                auto range = agentField(entry, "selectionRange");
+                if (range.type == JSONType.null_)
+                    range = agentField(entry, "range");
+                auto start = agentField(range, "start");
+                sym.location.path = documentPath;
+                sym.location.line = cast(long) agentUnsignedField(start, "line");
+                sym.location.character =
+                    cast(long) agentUnsignedField(start, "character");
+            }
+            if (sym.name.length) result ~= sym;
+            auto children = agentField(entry, "children");
+            if (children.type == JSONType.array)
+                walk(children, sym.name);
+        }
+    }
+    walk(value, null);
+    return result;
+}
+
+/// Settings for serve-d, sent right after `initialized`. dcad projects are
+/// not dub projects, so lint every opened file (the default only lints files
+/// inside a recognised project).
+JSONValue lspDidChangeConfiguration()
+{
+    JSONValue[string] d;
+    d["lintOnFileOpen"] = JSONValue("always");
+    d["enableLinting"] = JSONValue(true);
+    d["enableStaticLinting"] = JSONValue(true);
+    d["enableAutoComplete"] = JSONValue(true);
+    JSONValue[string] settings;
+    settings["d"] = JSONValue(d);
+    JSONValue[string] params;
+    params["settings"] = JSONValue(settings);
+    return lspNotification("workspace/didChangeConfiguration", JSONValue(params));
 }

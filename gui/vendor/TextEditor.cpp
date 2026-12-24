@@ -774,6 +774,33 @@ void TextEditor::HandleKeyboardInputs()
 	}
 }
 
+bool TextEditor::HoverCharacter(int* aLine, int* aCharIndex) const
+{
+	if (!mHoverValid) return false;
+	if (aLine) *aLine = mHoverCoords.mLine;
+	if (aCharIndex) *aCharIndex = GetCharacterIndex(mHoverCoords);
+	return true;
+}
+
+bool TextEditor::ConsumeCtrlClick()
+{
+	const bool v = mCtrlClicked;
+	mCtrlClicked = false;
+	return v;
+}
+
+void TextEditor::GotoCharacter(int aLine, int aCharIndex)
+{
+	if (aLine < 0) aLine = 0;
+	if (aLine >= (int)mLines.size()) aLine = (int)mLines.size() - 1;
+	SetCursorPosition(Coordinates(aLine, GetCharacterColumn(aLine, aCharIndex)));
+}
+
+int TextEditor::CursorCharacterIndex() const
+{
+	return GetCharacterIndex(GetActualCursorCoordinates());
+}
+
 void TextEditor::HandleMouseInputs()
 {
 	ImGuiIO& io = ImGui::GetIO();
@@ -781,8 +808,13 @@ void TextEditor::HandleMouseInputs()
 	auto ctrl = io.ConfigMacOSXBehaviors ? io.KeySuper : io.KeyCtrl;
 	auto alt = io.ConfigMacOSXBehaviors ? io.KeyCtrl : io.KeyAlt;
 
+	mHoverValid = false;
 	if (ImGui::IsWindowHovered())
 	{
+		mHoverCoords = ScreenPosToCoordinates(ImGui::GetMousePos());
+		mHoverValid = mHoverCoords.mLine >= 0 && mHoverCoords.mLine < (int)mLines.size();
+		if (mHoverValid && ctrl && !shift && !alt && ImGui::IsMouseClicked(0))
+			mCtrlClicked = true;
 		if (!shift && !alt)
 		{
 			auto click = ImGui::IsMouseClicked(0);

@@ -244,6 +244,10 @@ extern(C) nothrow @nogc
     void        dcad_textedit_set_error_markers(void* ed, const(char)* text);
     void        dcad_textedit_cursor(void* ed, int* line, int* column);
     void        dcad_textedit_insert_text(void* ed, const(char)* text);
+    int         dcad_textedit_hover(void* ed, int* line, int* index);
+    int         dcad_textedit_ctrl_clicked(void* ed);
+    void        dcad_textedit_goto(void* ed, int line, int index);
+    int         dcad_textedit_cursor_index(void* ed);
 
     // OCCT meshing
     int  dcad_mesh_shape(const(void)* shape, double deflection, DcadMesh* meshOut);

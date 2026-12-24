@@ -34,6 +34,23 @@ done
 exit "$missing"
 """
 
+[tasks.install-serve-d]
+description = "Build the D language server (serve-d) into the checkout, for the editor and the agent's lsp_* tools"
+run = """
+set -eu
+dub fetch serve-d --version=0.9.1
+dir="$(ls -d "$HOME"/.dub/packages/serve-d/0.9.1/serve-d)"
+(cd "$dir" && dub build -b release --compiler=ldc2)
+cp "$dir/serve-d" ./serve-d
+# serve-d needs DCD (completion, hover, definition); it looks beside itself.
+dub fetch dcd --version=0.19.4
+dcd="$HOME/.dub/packages/dcd/0.19.4/dcd"
+(cd "$dcd" && dub build -b release --compiler=ldc2 -c server \
+  && dub build -b release --compiler=ldc2 -c client)
+cp "$dcd/bin/dcd-server" "$dcd/bin/dcd-client" .
+echo "serve-d and DCD installed in $(pwd)"
+"""
+
 [tasks.build]
 description = "Build the GUI incrementally (debug)"
 run = "dub build :gui"

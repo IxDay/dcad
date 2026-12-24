@@ -226,6 +226,15 @@ string agentToolSentence(string tool, string argument, string status)
             verb = running ? "Searching for"
                  : failed ? "Could not search for" : "Searched for";
             break;
+        case "lsp_diagnostics":
+        case "lsp_definition":
+        case "lsp_references":
+        case "lsp_hover":
+        case "lsp_symbols":
+            verb = running ? "Asking the language server about"
+                 : failed ? "Language server failed on" : "Asked the language server about";
+            if (!object.length) object = tool["lsp_".length .. $];
+            break;
         case "subagent":
             verb = running ? "Starting a subagent"
                  : failed ? "Could not start a subagent" : "Ran a subagent";

@@ -20,7 +20,7 @@ import std.json : JSONType, JSONValue, parseJSON;
 import std.path : absolutePath, baseName, buildPath, dirName;
 import std.process : Config, Pid, Redirect, environment,
                     kill, pipeProcess, wait;
-import std.stdio : File;
+import std.stdio : File, stderr;
 import std.string : indexOf, split, strip, toLower;
 
 import gui.agentcore.schema : agentField, agentStringField, agentUnsignedField;
@@ -162,14 +162,60 @@ final class LspStdioChannel : LspChannel
             return false;
     }
 
+    private int[] children;
+
+    /// serve-d starts dcd-server as a child that survives it; remember the
+    /// children while serve-d is alive so they can be stopped afterwards.
+    void collectChildren()
+    {
+        version (Posix)
+        {
+            import std.process : execute;
+            import std.string : splitLines;
+            try
+            {
+                auto r = execute(["pgrep", "-P", pid.osHandle.to!string]);
+                foreach (line; r.output.splitLines)
+                    if (line.strip.length) children ~= line.strip.to!int;
+            }
+            catch (Exception) {}
+        }
+    }
+
+    void killChildren()
+    {
+        version (Posix)
+        {
+            import core.sys.posix.signal : posixKill = kill, SIGTERM;
+            foreach (c; children) posixKill(c, SIGTERM);
+            children = null;
+        }
+    }
+
+    /// Wait up to `ms` for the process to exit by itself.
+    void waitForExit(int ms)
+    {
+        import std.process : tryWait;
+        foreach (_; 0 .. ms / 20)
+        {
+            try if (tryWait(pid).terminated) { exited = true; return; }
+            catch (Exception) return;
+            Thread.sleep(dur!"msecs"(20));
+        }
+    }
+
+    private bool exited;
+
     void interrupt()
     {
         synchronized (mutex)
         {
             if (closed) return;
             closed = true;
+            if (exited) goto closeStdin;
             try kill(pid); catch (Exception) { /* already exited */ }
             try wait(pid); catch (Exception) { /* already reaped */ }
+        closeStdin:
             try stdinFile.close(); catch (Exception) { /* already closed */ }
         }
     }
@@ -195,6 +241,13 @@ struct LspSnapshot
     string status;
     LspDiagnostic[] diagnostics;
     LspCompletionItem[] completions;
+    /// Latest hover answer and the position it was asked for (0-based).
+    string hoverText;
+    long hoverLine = -1;
+    long hoverCharacter = -1;
+    /// Latest go-to-definition answer; `definitionSeq` changes with each one.
+    LspLocation[] definitions;
+    ulong definitionSeq;
 }
 
 private string searchPath(string name)
@@ -237,6 +290,7 @@ private final class LspBridgeState
     string projectRoot;
     ulong epoch;
     bool running;
+    bool initialized;
     string status = "D language server not started";
     long nextID = 1;
     long initializeID;
@@ -244,6 +298,27 @@ private final class LspBridgeState
     long[string] versions;
     LspDiagnostic[] diagnostics;
     LspCompletionItem[] completions;
+
+    // Request/response plumbing for blocking callers (the agent's tools).
+    bool[long] waiting;
+    JSONValue[long] answers;
+    // Fire-and-forget requests the GUI polls: id -> "hover" | "definition".
+    string[long] asyncKind;
+    long[long] asyncLine;
+    long[long] asyncChar;
+    string hoverText;
+    long hoverLine = -1;
+    long hoverCharacter = -1;
+    LspLocation[] definitions;
+    ulong definitionSeq;
+    // Diagnostics per file (absolute path) and how many times each was
+    // published, so a caller can wait for a fresh answer after an edit.
+    LspDiagnostic[][string] diagByPath;
+    ulong[string] diagStamp;
+    // Documents: opened by the editor (its text is authoritative) or by the
+    // agent's disk sync (text last sent, to detect changes).
+    bool[string] editorDocs;
+    string[string] syncedText;
 
     this()
     {
@@ -279,6 +354,11 @@ private final class LspBridgeState
             if (method == "textDocument/publishDiagnostics")
             {
                 diagnostics = parseLspDiagnostics(message);
+                immutable diagPath = lspURIToPath(
+                    agentStringField(agentField(message, "params"), "uri"));
+                import gui.debuglog : dlog;
+                diagByPath[diagPath] = diagnostics.dup;
+                ++diagStamp[diagPath];
                 status = "serve-d: " ~ diagnostics.length.to!string
                        ~ " diagnostic(s)";
                 return;
@@ -304,9 +384,40 @@ private final class LspBridgeState
                 return;
             }
 
+            if (id && id in waiting)
+            {
+                answers[id] = message;
+                waiting.remove(id);
+                return;
+            }
+
+            if (id && id in asyncKind)
+            {
+                immutable kind = asyncKind[id];
+                immutable line = asyncLine[id];
+                immutable character = asyncChar[id];
+                asyncKind.remove(id); asyncLine.remove(id); asyncChar.remove(id);
+                if (kind == "hover")
+                {
+                    hoverText = error.type == JSONType.null_
+                        ? parseLspHover(message) : null;
+                    hoverLine = line;
+                    hoverCharacter = character;
+                }
+                else if (kind == "definition")
+                {
+                    definitions = error.type == JSONType.null_
+                        ? parseLspLocations(message) : null;
+                    ++definitionSeq;
+                }
+                return;
+            }
+
             if (id && id == initializeID && result.type != JSONType.null_)
             {
                 channel.send(encodeLspMessage(lspInitialized()));
+                channel.send(encodeLspMessage(lspDidChangeConfiguration()));
+                initialized = true;
                 status = "serve-d ready";
                 return;
             }
@@ -406,17 +517,31 @@ final class DLspBridge
             if (!executable.length)
             {
                 synchronized (state.mutex)
-                    state.status = "serve-d not found - compiler diagnostics only";
+                    state.status = "serve-d not found - compiler diagnostics "
+                        ~ "only (install: mise run install-serve-d)";
                 return false;
             }
 
             auto args = [executable];
             try
             {
-                auto pipes = pipeProcess(args,
-                    Redirect.stdout | Redirect.stdin,
-                    environment.toAA(), Config.none, absolutePath(projectRoot));
-                channel = new LspStdioChannel(pipes.pid, pipes.stdin, pipes.stdout);
+                // serve-d and the DCD server print a lot to stderr (parse
+                // errors in library sources); keep that out of the terminal
+                // unless DCAD_LSP_STDERR=1.
+                import std.process : pipe, spawnProcess;
+                auto toServer = pipe();
+                auto fromServer = pipe();
+                version (Windows) enum devNull = "NUL";
+                else enum devNull = "/dev/null";
+                auto errFile = environment.get("DCAD_LSP_STDERR", "") == "1"
+                    ? stderr : File(devNull, "w");
+                auto pid = spawnProcess(args, toServer.readEnd,
+                    fromServer.writeEnd, errFile, environment.toAA(),
+                    Config.none, absolutePath(projectRoot));
+                toServer.readEnd.close();
+                fromServer.writeEnd.close();
+                channel = new LspStdioChannel(pid, toServer.writeEnd,
+                                              fromServer.readEnd);
             }
             catch (Exception e)
             {
@@ -434,6 +559,16 @@ final class DLspBridge
             state.diagnostics = null;
             state.completions = null;
             state.versions = null;
+            state.initialized = false;
+            state.waiting = null;
+            state.answers = null;
+            state.asyncKind = null;
+            state.diagByPath = null;
+            state.diagStamp = null;
+            state.editorDocs = null;
+            state.syncedText = null;
+            state.hoverText = null;
+            state.definitions = null;
             ++state.epoch;
             epoch = state.epoch;
             state.running = true;
@@ -483,12 +618,25 @@ final class DLspBridge
     void openDocument(string path, string text)
     {
         auto uri = documentURI(path);
-        sendMessage(lspDidOpen(uri, text, bumpVersion(uri)));
+        bool agentHadIt;
+        synchronized (state.mutex)
+        {
+            state.editorDocs[uri] = true;
+            agentHadIt = (uri in state.syncedText) !is null;
+            state.syncedText.remove(uri);
+        }
+        // Already open on the server through the agent's disk sync: a second
+        // didOpen would break the protocol, so continue with a change.
+        if (agentHadIt)
+            sendMessage(lspDidChange(uri, text, bumpVersion(uri)));
+        else
+            sendMessage(lspDidOpen(uri, text, bumpVersion(uri)));
     }
 
     void changeDocument(string path, string text)
     {
         auto uri = documentURI(path);
+        synchronized (state.mutex) state.editorDocs[uri] = true;
         sendMessage(lspDidChange(uri, text, bumpVersion(uri)));
     }
 
@@ -499,7 +647,13 @@ final class DLspBridge
 
     void closeDocument(string path)
     {
-        sendMessage(lspDidClose(documentURI(path)));
+        auto uri = documentURI(path);
+        synchronized (state.mutex)
+        {
+            state.editorDocs.remove(uri);
+            state.syncedText.remove(uri);
+        }
+        sendMessage(lspDidClose(uri));
     }
 
     void requestCompletion(string path, long line, long character)
@@ -517,6 +671,228 @@ final class DLspBridge
                                   LspPosition(line, character)));
     }
 
+    // ---- Editor queries: asynchronous, answers arrive through drain() ----
+
+    private void sendAsync(string kind, string path, long line, long character,
+                           JSONValue delegate(long id, string uri) build)
+    {
+        long id;
+        synchronized (state.mutex)
+        {
+            if (!state.running || state.channel is null) return;
+            id = state.nextID++;
+            state.asyncKind[id] = kind;
+            state.asyncLine[id] = line;
+            state.asyncChar[id] = character;
+        }
+        sendMessage(build(id, documentURI(path)));
+    }
+
+    void requestHover(string path, long line, long character)
+    {
+        sendAsync("hover", path, line, character, (id, uri) =>
+            lspPositionRequest(id, "textDocument/hover", uri,
+                               LspPosition(line, character)));
+    }
+
+    void requestDefinition(string path, long line, long character)
+    {
+        sendAsync("definition", path, line, character, (id, uri) =>
+            lspPositionRequest(id, "textDocument/definition", uri,
+                               LspPosition(line, character)));
+    }
+
+    // ---- Agent queries: blocking, run on the agent's thread ----
+
+    /// True once serve-d has answered `initialize`.
+    bool ready()
+    {
+        synchronized (state.mutex)
+            return state.running && state.initialized;
+    }
+
+    string status()
+    {
+        synchronized (state.mutex) return state.status;
+    }
+
+    bool running()
+    {
+        synchronized (state.mutex) return state.running;
+    }
+
+    /// Send a request and wait for its answer. Returns JSONValue.init on
+    /// timeout or when the server is not running.
+    JSONValue request(JSONValue delegate(long id) build, int timeoutMs = 8000)
+    {
+        // serve-d answers nothing before `initialize` has completed.
+        foreach (_; 0 .. 1000)
+        {
+            if (ready() || !running()) break;
+            Thread.sleep(dur!"msecs"(10));
+        }
+        long id;
+        synchronized (state.mutex)
+        {
+            if (!state.running || state.channel is null || !state.initialized)
+                return JSONValue.init;
+            id = state.nextID++;
+            state.waiting[id] = true;
+        }
+        sendMessage(build(id));
+        immutable limit = timeoutMs / 5;
+        foreach (_; 0 .. limit)
+        {
+            synchronized (state.mutex)
+            {
+                if (auto a = id in state.answers)
+                {
+                    auto answer = *a;
+                    state.answers.remove(id);
+                    return answer;
+                }
+                if (!state.running) break;
+            }
+            Thread.sleep(dur!"msecs"(5));
+        }
+        synchronized (state.mutex)
+        {
+            state.waiting.remove(id);
+            state.answers.remove(id);
+        }
+        return JSONValue.init;
+    }
+
+    /// Make the server see the file as it is on disk (agent edits go to disk).
+    /// Files the editor has open are left alone: the editor's text wins.
+    /// Returns "" when synced, otherwise a reason; sets `changed` when the
+    /// server was told about new content.
+    string syncFromDisk(string path, out bool changed)
+    {
+        changed = false;
+        import std.file : readText;
+        auto uri = documentURI(path);
+        string text;
+        try text = readText(absolutePath(
+            state.projectRoot.length ? buildPath(state.projectRoot, path) : path));
+        catch (Exception e) return "cannot read " ~ path ~ ": " ~ e.msg;
+        bool known, edited;
+        synchronized (state.mutex)
+        {
+            if (!state.running) return "serve-d is not running";
+            edited = (uri in state.editorDocs) !is null;
+            if (edited) return "";
+            auto prev = uri in state.syncedText;
+            known = prev !is null;
+            if (known && *prev == text) return "";
+            state.syncedText[uri] = text;
+        }
+        changed = true;
+        if (known) sendMessage(lspDidChange(uri, text, bumpVersion(uri)));
+        else sendMessage(lspDidOpen(uri, text, bumpVersion(uri)));
+        // serve-d lints (syntax errors, style) when a file is saved.
+        sendMessage(lspDidSave(uri, text));
+        return "";
+    }
+
+    /// Diagnostics for `path` after syncing the file from disk. Waits up to
+    /// `waitMs` for serve-d to publish (it analyses after a short delay).
+    LspDiagnostic[] diagnosticsFor(string path, out bool fresh, int waitMs = 10000)
+    {
+        fresh = false;
+        auto full = state.projectRoot.length
+            ? absolutePath(buildPath(state.projectRoot, path)) : absolutePath(path);
+        ulong before;
+        synchronized (state.mutex) before = state.diagStamp.get(full, 0);
+        bool changed;
+        syncFromDisk(path, changed);
+        immutable needFresh = changed || before == 0;
+        // serve-d publishes more than once per change (parser, then linter):
+        // wait for the first fresh publish, then until it has been quiet.
+        ulong last = before;
+        int quiet;
+        bool sawFresh = !needFresh;
+        foreach (_; 0 .. waitMs / 20)
+        {
+            synchronized (state.mutex)
+            {
+                immutable now = state.diagStamp.get(full, 0);
+                if (now != last) { last = now; quiet = 0; sawFresh = true; }
+                else if (sawFresh && ++quiet >= 75)     // 1.5 s without news
+                {
+                    fresh = true;
+                    return state.diagByPath.get(full, null).dup;
+                }
+                if (!state.running) break;
+            }
+            Thread.sleep(dur!"msecs"(20));
+        }
+        fresh = sawFresh;
+        synchronized (state.mutex) return state.diagByPath.get(full, null).dup;
+    }
+
+    /// Every file the server has published diagnostics for (non-empty only).
+    LspDiagnostic[][string] allDiagnostics()
+    {
+        LspDiagnostic[][string] copy;
+        synchronized (state.mutex)
+            foreach (path, list; state.diagByPath)
+                if (list.length) copy[path] = list.dup;
+        return copy;
+    }
+
+    string projectRoot()
+    {
+        synchronized (state.mutex) return state.projectRoot;
+    }
+
+    LspLocation[] definitionOf(string path, long line, long character)
+    {
+        bool changed;
+        syncFromDisk(path, changed);
+        auto uri = documentURI(path);
+        auto answer = request((id) => lspPositionRequest(
+            id, "textDocument/definition", uri, LspPosition(line, character)));
+        return parseLspLocations(answer);
+    }
+
+    LspLocation[] referencesOf(string path, long line, long character)
+    {
+        bool changed;
+        syncFromDisk(path, changed);
+        auto uri = documentURI(path);
+        auto answer = request((id) => lspPositionRequest(
+            id, "textDocument/references", uri, LspPosition(line, character),
+            true), 15000);
+        return parseLspLocations(answer);
+    }
+
+    string hoverOf(string path, long line, long character)
+    {
+        bool changed;
+        syncFromDisk(path, changed);
+        auto uri = documentURI(path);
+        auto answer = request((id) => lspPositionRequest(
+            id, "textDocument/hover", uri, LspPosition(line, character)));
+        return parseLspHover(answer);
+    }
+
+    LspSymbol[] symbolsOf(string path)
+    {
+        bool changed;
+        syncFromDisk(path, changed);
+        auto uri = documentURI(path);
+        auto answer = request((id) => lspDocumentSymbolRequest(id, uri));
+        return parseLspSymbols(answer, absolutePath(
+            state.projectRoot.length ? buildPath(state.projectRoot, path) : path));
+    }
+
+    LspSymbol[] workspaceSymbols(string query)
+    {
+        auto answer = request((id) => lspWorkspaceSymbolRequest(id, query));
+        return parseLspSymbols(answer);
+    }
+
     /// Copy worker-produced state onto the GUI thread.
     void drain(ref LspSnapshot destination)
     {
@@ -526,6 +902,11 @@ final class DLspBridge
             destination.status = state.status;
             destination.diagnostics = state.diagnostics.dup;
             destination.completions = state.completions.dup;
+            destination.hoverText = state.hoverText;
+            destination.hoverLine = state.hoverLine;
+            destination.hoverCharacter = state.hoverCharacter;
+            destination.definitions = state.definitions.dup;
+            destination.definitionSeq = state.definitionSeq;
         }
     }
 
@@ -543,9 +924,25 @@ final class DLspBridge
             worker = reader;
             reader = null;
         }
+        // Ask serve-d to quit: it then stops its DCD server too. Killing it
+        // outright would leave dcd-server running.
+        if (channel !is null)
+        {
+            auto stdio = cast(LspStdioChannel) channel;
+            if (stdio !is null)
+            {
+                long id;
+                synchronized (state.mutex) id = state.nextID++;
+                stdio.collectChildren();
+                channel.send(encodeLspMessage(lspShutdown(id)));
+                channel.send(encodeLspMessage(lspExit()));
+                stdio.waitForExit(1500);
+            }
+        }
         // Stop the process and unblock the reader before touching the stdout
         // handle, then join so no worker outlives the bridge.
         if (channel !is null) channel.interrupt();
+        if (auto stdio = cast(LspStdioChannel) channel) stdio.killChildren();
         if (worker !is null) worker.join();
         if (channel !is null) channel.dispose();
     }

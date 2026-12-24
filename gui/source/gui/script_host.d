@@ -433,7 +433,7 @@ private string asModule(string source, string modName)
  * their resource root, so editing works on a machine with no system D compiler.
  * Source checkouts continue to use whatever `ldc2` is on PATH.
  */
-private string compilerExecutable(string repoRoot)
+string compilerExecutable(string repoRoot)
 {
     version (Windows)
     {
