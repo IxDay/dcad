@@ -82,6 +82,19 @@ FALLBACK_RPATHS = [
 ]
 
 
+def edit(binary, *args):
+    """Run install_name_tool. Some linkers leave a LINKEDIT layout that it
+    rejects right after the signature is removed ("link edit information does
+    not fill the __LINKEDIT segment"); re-signing normalises the file, after
+    which the edit works."""
+    cmd = ["install_name_tool", *args, str(binary)]
+    if subprocess.run(cmd).returncode == 0:
+        return
+    subprocess.run(["codesign", "--force", "--sign", "-", str(binary)],
+                   check=True)
+    subprocess.run(cmd, check=True)
+
+
 def main():
     binary = ROOT / "dcad-gui"
     if not binary.exists():
@@ -95,8 +108,7 @@ def main():
             continue
         replacement = "@rpath/" + Path(old).name
         if old != replacement:
-            subprocess.run(["install_name_tool", "-change", old, replacement,
-                            str(binary)], check=True)
+            edit(binary, "-change", old, replacement)
 
     present = existing_rpaths(binary)
     for rpath in sorted(present):
@@ -107,8 +119,7 @@ def main():
     # -add_rpath appends, so install the launcher path before the .app path and
     # leave the checkout fallback last.
     for rpath in PRIVATE_RPATHS + FALLBACK_RPATHS:
-        subprocess.run(["install_name_tool", "-add_rpath", rpath,
-                        str(binary)], check=True)
+        edit(binary, "-add_rpath", rpath)
     # install_name_tool invalidates any existing signature. Apple Silicon will
     # refuse to execute an unsigned GUI, so make signing failures build errors.
     if shutil.which("codesign"):

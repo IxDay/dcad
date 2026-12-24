@@ -2,11 +2,27 @@ name: build
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
-# One job per supported target. All builds are native: LDC has no Windows
-# ARM64 toolchain, so a Windows ARM64 job cannot link against an ARM D runtime.
+# Every push to main rebuilds all targets and republishes the 0.1.0 release:
+# the tag is force-moved to the pushed commit and the release is recreated with
+# fresh assets. A newer push cancels a run that is still building, so an old
+# run can never overwrite a newer release.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+# One job per supported target. All builds are native.
+#   Windows ARM64 is not built: LDC ships no Windows ARM64 compiler/runtime and
+#   OCCT has no prebuilt ARM64 binaries. The x86_64 build runs on Windows on
+#   ARM through Microsoft's x64 emulation.
+#   Linux builds on Ubuntu 24.04, so they need glibc 2.39 or newer.
+#
+# Scripts are Nushell: one syntax and the same tools on Linux, macOS and
+# Windows (Git Bash on the Windows runner has no unzip and a different PATH).
+# Only tests/run.sh itself still needs bash.
 jobs:
   build:
     name: ${{ matrix.name }}
@@ -21,9 +37,6 @@ jobs:
           - name: linux-aarch64
             runner: ubuntu-24.04-arm
             ldc: ldc2-1.43.0-linux-aarch64.tar.xz
-          - name: macos-x86_64
-            runner: macos-15-intel
-            ldc: ldc2-1.43.0-osx-x86_64.tar.xz
           - name: macos-arm64
             runner: macos-15
             ldc: ldc2-1.43.0-osx-arm64.tar.xz
@@ -33,31 +46,36 @@ jobs:
 
     defaults:
       run:
-        shell: bash
+        shell: nu {0}
 
     steps:
       - uses: actions/checkout@v4
 
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.118.0"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Install LDC (POSIX)
         if: runner.os != 'Windows'
         run: |
-          mkdir -p "$RUNNER_TEMP/ldc"
-          curl -fsSL "https://github.com/ldc-developers/ldc/releases/download/v1.43.0/${{ matrix.ldc }}" \
-            | tar -xJ -C "$RUNNER_TEMP/ldc" --strip-components=1
-          echo "$RUNNER_TEMP/ldc/bin" >> "$GITHUB_PATH"
-          echo "DCAD_LDC_ROOT=$RUNNER_TEMP/ldc" >> "$GITHUB_ENV"
-          "$RUNNER_TEMP/ldc/bin/ldc2" --version
+          let ldc = $env.RUNNER_TEMP | path join ldc
+          mkdir $ldc
+          ^curl -fsSL "https://github.com/ldc-developers/ldc/releases/download/v1.43.0/${{ matrix.ldc }}" | ^tar -xJ -C $ldc --strip-components=1
+          $"($ldc)/bin\n" | save --append $env.GITHUB_PATH
+          $"DCAD_LDC_ROOT=($ldc)\n" | save --append $env.GITHUB_ENV
+          ^$"($ldc)/bin/ldc2" --version
 
-      - name: Install LDC and MSVC environment (Windows x86-64)
+      - name: Install LDC (Windows x86-64)
         if: runner.os == 'Windows'
         run: |
-          mkdir -p /c/dcad/ldc
-          curl -fsSL -o /tmp/ldc.7z \
-            "https://github.com/ldc-developers/ldc/releases/download/v1.43.0/${{ matrix.ldc }}"
-          7z x /tmp/ldc.7z -o/c/dcad/ldc -y >/dev/null
-          LDC_ROOT=$(find /c/dcad/ldc -maxdepth 1 -type d -name 'ldc2-*' | head -1)
-          echo "$(cygpath -w "$LDC_ROOT/bin")" >> "$GITHUB_PATH"
-          echo "DCAD_LDC_ROOT=$(cygpath -w "$LDC_ROOT")" >> "$GITHUB_ENV"
+          mkdir C:/dcad/ldc
+          ^curl -fsSL -o C:/dcad/ldc.7z "https://github.com/ldc-developers/ldc/releases/download/v1.43.0/${{ matrix.ldc }}"
+          ^7z x C:/dcad/ldc.7z -oC:/dcad/ldc -y | ignore
+          let root = (glob C:/dcad/ldc/ldc2-* | first | path expand)
+          $"($root)\\bin\n" | save --append $env.GITHUB_PATH
+          $"DCAD_LDC_ROOT=($root)\n" | save --append $env.GITHUB_ENV
 
       # LDC's MSVC target needs a COFF linker. A portable lld-link is enough,
       # so released users do not need Visual Studio just to run a script. It is
@@ -65,18 +83,15 @@ jobs:
       - name: Stage portable linker (Windows x86-64)
         if: runner.os == 'Windows'
         run: |
-          set -eu
-          mkdir -p /c/dcad/lld/bin
-          curl -fsSL -o /c/dcad/lld/rustc.tar.xz \
-            https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-x86_64-pc-windows-msvc.tar.xz
-          tar -xJf /c/dcad/lld/rustc.tar.xz -C /c/dcad/lld
+          mkdir C:/dcad/lld/bin
+          ^curl -fsSL -o C:/dcad/lld/rustc.tar.xz https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-x86_64-pc-windows-msvc.tar.xz
+          ^tar -xJf C:/dcad/lld/rustc.tar.xz -C C:/dcad/lld
           # rust-lld is a multicall binary. Copied under the lld-link.exe name
           # it acts as lld-link, without needing Visual Studio or a sibling
           # wrapper executable.
-          RUST_LLD=$(find /c/dcad/lld -name rust-lld.exe | head -1)
-          test -n "$RUST_LLD"
-          cp "$RUST_LLD" /c/dcad/lld/bin/lld-link.exe
-          echo "DCAD_LLD_LINK=$(cygpath -w /c/dcad/lld/bin/lld-link.exe)" >> "$GITHUB_ENV"
+          let rust_lld = (glob C:/dcad/lld/**/rust-lld.exe | first)
+          cp $rust_lld C:/dcad/lld/bin/lld-link.exe
+          $"DCAD_LLD_LINK=(C:/dcad/lld/bin/lld-link.exe | path expand)\n" | save --append $env.GITHUB_ENV
 
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
@@ -84,38 +99,40 @@ jobs:
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libocct-foundation-dev libocct-modeling-data-dev \
-            libocct-modeling-algorithms-dev libocct-data-exchange-dev \
-            libocct-ocaf-dev libglfw3-dev libgl1-mesa-dev \
-            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+          let packages = [
+            libocct-foundation-dev libocct-modeling-data-dev
+            libocct-modeling-algorithms-dev libocct-data-exchange-dev
+            libocct-ocaf-dev libglfw3-dev libgl1-mesa-dev
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev
             g++
+          ]
+          ^sudo apt-get update
+          ^sudo apt-get install -y --no-install-recommends ...$packages
 
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
-        run: brew install opencascade glfw
+        run: ^brew install opencascade glfw
 
       # Prebuilt MSVC binaries avoid a 1h+ OCCT source build on hosted runners.
       # Both archives use the stable Microsoft C++ ABI that LDC targets.
       - name: Stage prebuilt OCCT and GLFW (Windows)
         if: runner.os == 'Windows'
         run: |
-          set -eu
-          mkdir -p /c/dcad/occt/include/opencascade /c/dcad/occt/lib \
-                   /c/dcad/occt/bin /c/dcad/deps
-          curl -fsSL -o /c/dcad/deps/occt.zip \
-            https://github.com/Open-Cascade-SAS/OCCT/releases/download/V7_9_3/opencascade-7.9.3-vc14-64.zip
-          unzip -q /c/dcad/deps/occt.zip -d /c/dcad/deps
-          OCCT=/c/dcad/deps/opencascade-7.9.3-vc14-64
-          cp -R "$OCCT/inc/." /c/dcad/occt/include/opencascade/
-          cp "$OCCT/win64/vc14/lib/"*.lib /c/dcad/occt/lib/
-          cp "$OCCT/win64/vc14/bin/"*.dll /c/dcad/occt/bin/
+          let deps = "C:/dcad/deps"
+          let stage = "C:/dcad/occt"
+          mkdir $"($stage)/include/opencascade" $"($stage)/lib" $"($stage)/bin" $deps
+
+          ^curl -fsSL -o $"($deps)/occt.zip" https://github.com/Open-Cascade-SAS/OCCT/releases/download/V7_9_3/opencascade-7.9.3-vc14-64.zip
+          ^7z x $"($deps)/occt.zip" $"-o($deps)" -y | ignore
+          let occt = $"($deps)/opencascade-7.9.3-vc14-64"
+          glob $"($occt)/inc/*" | each {|f| cp -r $f $"($stage)/include/opencascade/" }
+          glob $"($occt)/win64/vc14/lib/*.lib" | each {|f| cp $f $"($stage)/lib/" }
+          glob $"($occt)/win64/vc14/bin/*.dll" | each {|f| cp $f $"($stage)/bin/" }
 
           # OCCT's DLLs import these from its separate 3rdparty package. The
           # list is the transitive closure for the libraries dcad links, not
           # the full archive (which also contains Qt/VTK/Tcl tooling).
-          THIRDPARTY="
+          let thirdparty = [
             3rdparty-vc14-64/jemalloc-vc14-64/bin/jemalloc.dll
             3rdparty-vc14-64/tbb-2021.13.0-x64/bin/tbb12.dll
             3rdparty-vc14-64/ffmpeg-3.3.4-64/bin/avcodec-57.dll
@@ -126,50 +143,51 @@ jobs:
             3rdparty-vc14-64/freetype-2.13.3-x64/bin/freetype.dll
             3rdparty-vc14-64/openvr-1.14.15-64/bin/win64/openvr_api.dll
             3rdparty-vc14-64/msvc-vc14-64/vcomp140.dll
-          "
-          curl -fsSL -o /c/dcad/deps/occt3p.zip \
-            https://github.com/Open-Cascade-SAS/OCCT/releases/download/V7_9_3/3rdparty-vc14-64.zip
-          unzip -q /c/dcad/deps/occt3p.zip $THIRDPARTY -d /c/dcad/deps
-          for dll in $THIRDPARTY; do
-            cp "/c/dcad/deps/$dll" /c/dcad/occt/bin/
-          done
+          ]
+          ^curl -fsSL -o $"($deps)/occt3p.zip" https://github.com/Open-Cascade-SAS/OCCT/releases/download/V7_9_3/3rdparty-vc14-64.zip
+          ^7z x $"($deps)/occt3p.zip" $"-o($deps)" -y ...$thirdparty | ignore
+          for dll in $thirdparty { cp $"($deps)/($dll)" $"($stage)/bin/" }
 
-          curl -fsSL -o /c/dcad/deps/glfw.zip \
-            https://github.com/glfw/glfw/releases/download/3.4/glfw-3.4.bin.WIN64.zip
-          unzip -q /c/dcad/deps/glfw.zip -d /c/dcad/deps
-          GLFW=/c/dcad/deps/glfw-3.4.bin.WIN64
-          cp -R "$GLFW/include/GLFW" /c/dcad/occt/include/
+          ^curl -fsSL -o $"($deps)/glfw.zip" https://github.com/glfw/glfw/releases/download/3.4/glfw-3.4.bin.WIN64.zip
+          ^7z x $"($deps)/glfw.zip" $"-o($deps)" -y | ignore
+          let glfw = $"($deps)/glfw-3.4.bin.WIN64"
+          cp -r $"($glfw)/include/GLFW" $"($stage)/include/"
           # glfw3_mt.lib matches LDC's /MT CRT; the plain glfw3.lib is /MD.
-          cp "$GLFW/lib-vc2022/glfw3_mt.lib" /c/dcad/occt/lib/
+          cp $"($glfw)/lib-vc2022/glfw3_mt.lib" $"($stage)/lib/"
 
-          echo 'C:\dcad\occt\bin' >> "$GITHUB_PATH"
-          echo "DCAD_OCCT_INCLUDE=C:/dcad/occt/include/opencascade" >> "$GITHUB_ENV"
+          "C:\\dcad\\occt\\bin\n" | save --append $env.GITHUB_PATH
+          "DCAD_OCCT_INCLUDE=C:/dcad/occt/include/opencascade\n" | save --append $env.GITHUB_ENV
 
       # The D language server for the editor and the agent's lsp_* tools. It is
       # staged next to the app; a failure here must not block the release (the
       # app falls back to compiler diagnostics when serve-d is missing).
       - name: Build serve-d
         continue-on-error: true
-        shell: bash
         run: |
-          dub fetch serve-d --version=0.9.1
-          (cd "$HOME/.dub/packages/serve-d/0.9.1/serve-d" 2>/dev/null \
-            || cd "$LOCALAPPDATA/dub/packages/serve-d/0.9.1/serve-d"
-           dub build -b release --compiler=ldc2
-           exe=serve-d; [ -f serve-d.exe ] && exe=serve-d.exe
-           cp "$exe" "$GITHUB_WORKSPACE/$exe")
-          dub fetch dcd --version=0.19.4
-          (cd "$HOME/.dub/packages/dcd/0.19.4/dcd" 2>/dev/null \
-            || cd "$LOCALAPPDATA/dub/packages/dcd/0.19.4/dcd"
-           dub build -b release --compiler=ldc2 -c server
-           dub build -b release --compiler=ldc2 -c client
-           cp bin/dcd-server* bin/dcd-client* "$GITHUB_WORKSPACE/")
+          let dub_home = if $nu.os-info.name == "windows" {
+            $env.LOCALAPPDATA | path join dub
+          } else {
+            $env.HOME | path join .dub
+          }
+          let work = $env.GITHUB_WORKSPACE
+
+          ^dub fetch serve-d --version=0.9.1
+          cd ($dub_home | path join packages serve-d 0.9.1 serve-d)
+          ^dub build -b release --compiler=ldc2
+          cp ...(["serve-d" "serve-d.exe"] | where {|f| $f | path exists }) $work
+
+          ^dub fetch dcd --version=0.19.4
+          cd ($dub_home | path join packages dcd 0.19.4 dcd)
+          ^dub build -b release --compiler=ldc2 -c server
+          ^dub build -b release --compiler=ldc2 -c client
+          cp ...(["bin/dcd-server" "bin/dcd-server.exe" "bin/dcd-client" "bin/dcd-client.exe"] | where {|f| $f | path exists }) $work
 
       # tests/run.sh also relocates the macOS GUI and builds/verifies the
       # self-extracting launcher whenever DCAD_EMBED_RESOURCES=1. The launcher
       # itself links no OCCT/GLFW: everything the GUI needs is in that one
       # executable and is expanded into a cache on first run.
       - name: Build, test and embed
+        shell: bash
         env:
           DCAD_BUILD_TYPE: release
           DCAD_EMBED_RESOURCES: 1
@@ -182,14 +200,12 @@ jobs:
       # executable as an app. No bundled README: notes live on the release.
       - name: Stage release asset
         env:
-          DCAD_VERSION: ${{ github.ref_name }}
+          DCAD_VERSION: 0.1.0
         run: |
-          set -eu
-          TARGET="dcad-${{ matrix.name }}"
-          mkdir -p dist
-          python3 tools/package_release.py "$TARGET" \
-            --out dist --version "$DCAD_VERSION"
-          ls -lh dist
+          let target = "dcad-${{ matrix.name }}"
+          mkdir dist
+          ^python3 tools/package_release.py $target --out dist --version $env.DCAD_VERSION
+          ls -l dist
 
       - name: Upload GUI package
         uses: actions/upload-artifact@v4
@@ -199,48 +215,68 @@ jobs:
 
   release:
     name: publish release
-    if: startsWith(github.ref, 'refs/tags/')
+    # Publish whatever built, even when one platform failed, but never from a
+    # pull request or a cancelled (superseded) run.
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    defaults:
+      run:
+        shell: nu {0}
     steps:
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.118.0"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - uses: actions/download-artifact@v4
         with:
           pattern: dcad-*
           path: dist
           merge-multiple: true
 
-      - name: Publish GitHub Release
+      - name: Republish 0.1.0 at this commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # This job has no checkout, so gh cannot infer the repository from
           # a local git remote. Point it at the workflow's repository.
           GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
         run: |
-          set -eu
-          TAG="${GITHUB_REF_NAME}"
-          NOTES="$RUNNER_TEMP/dcad-release-notes.md"
-          cat > "$NOTES" <<'EOF'
+          let tag = "0.1.0"
+          let assets = (glob dist/*)
+          if ($assets | is-empty) { error make {msg: "no build produced an asset"} }
+          ls -l dist
+
+          let notes = r#'Rolling build of `@SHA@` (every push to main republishes this release).
+
+          | Platform | Asset |
+          |---|---|
+          | Linux x86_64 (glibc 2.39+) | `dcad-linux-x86_64` |
+          | Linux aarch64 (glibc 2.39+) | `dcad-linux-aarch64` |
+          | macOS Apple Silicon | `dcad-macos-arm64.app.zip` |
+          | Windows x86_64 (also runs on Windows on ARM) | `dcad-windows-x86_64.exe` |
+
           Linux and Windows assets are single self-extracting binaries. On Linux,
           make the download executable (`chmod +x dcad-<target>`), then run it.
           The first launch expands the GUI, icons, fonts, sample projects and the
           private compiler/toolchain into a versioned cache.
 
-          macOS assets are `dcad-macos-*.app.zip`. Unzip the download to get
-          `dcad.app`, then open it from Finder. The app includes its own D
-          compiler, so `ldc2` is not needed on PATH. The bundle is ad-hoc signed.
-          A free Apple account cannot issue a Developer ID certificate or notarize
-          the app, so Gatekeeper still warns on first launch. Open the app once,
-          then go to System Settings → Privacy & Security and click **Open
-          Anyway**. If that still refuses, remove the download's quarantine
-          attribute in Terminal: `xattr -dr com.apple.quarantine /path/to/dcad.app`.
-          EOF
-          ls -lh dist
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-            gh release edit "$TAG" --notes-file "$NOTES"
-          else
-            gh release create "$TAG" dist/* \
-              --title "$TAG" --notes-file "$NOTES"
-          fi
+          macOS: unzip the download to get `dcad.app`, then open it from Finder.
+          The app includes its own D compiler, so `ldc2` is not needed on PATH.
+          The bundle is ad-hoc signed. A free Apple account cannot issue a
+          Developer ID certificate or notarize the app, so Gatekeeper warns on
+          first launch: open it once, then System Settings, Privacy & Security,
+          **Open Anyway**. If that still refuses, run
+          `xattr -dr com.apple.quarantine /path/to/dcad.app`.
+          '#
+          let notes_file = $env.RUNNER_TEMP | path join notes.md
+          $notes | str replace "@SHA@" ($env.SHA | str substring 0..8) | save -f $notes_file
+
+          # Recreate the release so removed platforms leave no stale assets,
+          # and move the tag to this commit (--cleanup-tag + --target).
+          do --ignore-errors { ^gh release delete $tag --yes --cleanup-tag }
+          ^gh release create $tag ...$assets --target $env.SHA --title $tag --notes-file $notes_file
