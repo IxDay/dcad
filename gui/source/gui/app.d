@@ -18,10 +18,11 @@ import std.path : absolutePath, buildPath, baseName, dirName, extension, relativ
 import std.uni : toLower;
 import gui.git_status : GitState, GitStatusMap, GitStatusWatcher;
 import gui.script_job : ScriptJobRunner, JobDone;
-import gui.angles : AngleMark, oddAngles, formatDegrees;
+import gui.angles : AngleMark, FeatureEdge, featureEdges, oddAngles, formatDegrees;
 import std.string : toStringz, fromStringz, format, splitLines, startsWith,
                     endsWith, indexOf, lastIndexOf, strip, stripRight;
 import std.algorithm.sorting : sort;
+import std.algorithm.iteration : filter;
 import std.algorithm.searching : canFind, any;
 import std.array : array, join, split;
 import std.conv : to;
@@ -38,7 +39,7 @@ import gui.agent_commands : parseAgentCommand, agentCommandArgs,
                             agentCommandHelp, agentModelPickerMove;
 import gui.agentcore.native_transport : AgentNativeTransport;
 import gui.platform : processId, nativeHandles, resourceRoot;
-import gui.debuglog : dumpException, handleCrashReportArg, initDebug, dlog, debugState, debugPhase, debugPhaseEnd, debugHeartbeat;
+import gui.debuglog : debugEnabled, dumpException, handleCrashReportArg, initDebug, dlog, debugState, debugPhase, debugPhaseEnd, debugHeartbeat;
 import gui.project : Project, ProjectChoice, askProjectChoice,
                      chooseExistingProject, chooseProjectParent,
                      fallbackProjectRoot, newProjectRoot;
@@ -887,6 +888,13 @@ void guiMain(string[] args)
     bool hoverAsked;
     ulong definitionSeenSeq;
     bool definitionPending;
+    // Browser-style history of the files shown in the preview.
+    string[] navBack, navForward;
+    bool navigating;
+    bool partPressed;
+    string revealPending;     // Explorer row to scroll to after an open
+    int partPressIndex = -1;
+    float partPressX = 0, partPressY = 0;
 
     // Hot-load artefacts live in the system temp dir, never in the repo.
     immutable workDir = buildPath(tempDir(), "dcad-gui-" ~ processId.to!string);
@@ -1250,6 +1258,23 @@ void guiMain(string[] args)
     {
         dlog("open file: %s", key);
         debugState("file", key);
+        // Show the file in the Explorer: open its folders, highlight the row
+        // and scroll to it.
+        {
+            string dir = dirName(key);
+            while (dir.length && dir != ".")
+            {
+                folderOpen[dir] = true;
+                dir = dirName(dir);
+            }
+            revealPending = key;
+        }
+        if (!navigating && currentFile.length && key != currentFile)
+        {
+            navBack ~= currentFile;
+            if (navBack.length > 50) navBack = navBack[1 .. $];
+            navForward = null;
+        }
         auto openedText = readText(absPath);
         lsp.closeDocument(currentFile);
         dcad_textedit_set_text(editor, openedText.toStringz);
@@ -1264,6 +1289,62 @@ void guiMain(string[] args)
         runAfterOpen = key.endsWith(".d") &&
             ["build()", "dcadMain()", "dcadParts()"]
                 .any!(m => openedText.canFind(m));
+    }
+
+    /// Back / forward through the files opened so far (a click on a piece, the
+    /// Explorer, a go-to-definition all add to the history).
+    void navigateHistory(bool back)
+    {
+        if (back ? navBack.length == 0 : navForward.length == 0) return;
+        string target;
+        if (back)
+        {
+            target = navBack[$ - 1];
+            navBack = navBack[0 .. $ - 1];
+            navForward ~= currentFile;
+        }
+        else
+        {
+            target = navForward[$ - 1];
+            navForward = navForward[0 .. $ - 1];
+            navBack ~= currentFile;
+        }
+        immutable absTarget = buildPath(projectRoot, target);
+        if (!exists(absTarget))
+        {
+            status = target ~ " no longer exists";
+            return;
+        }
+        navigating = true;
+        scope(exit) navigating = false;
+        try openProjectFile(target, absTarget);
+        catch (Exception)
+            status = "Cannot open " ~ target;
+    }
+
+    /// Open the file that builds animation part `index`. The part names its
+    /// own source (the piece file); projects that do not fall back to the id
+    /// convention.
+    void openPartSource(int index)
+    {
+        auto partName = host.animPartName(index);
+        auto rel = host.animPartSource(index);
+        if (rel !is null && (!rel.length
+            || !exists(buildPath(projectRoot, rel))))
+            rel = null;
+        if (rel is null)
+            rel = partSourceFile(host.animPartId(index), projectRoot);
+        if (rel is null && partName.length)
+            rel = partSourceFile(partName, projectRoot);
+        if (rel is null)
+        {
+            status = "No source file for " ~ partName;
+            return;
+        }
+        dlog("part %d (%s) -> %s", index, host.animPartId(index), rel);
+        try openProjectFile(rel, buildPath(projectRoot, rel));
+        catch (Exception)
+            status = "Cannot open " ~ rel;
     }
 
     /// Open the current file's text in the editor after a file operation.
@@ -1558,6 +1639,11 @@ void guiMain(string[] args)
                     catch (Exception)
                         status = "Cannot open " ~ key;
                 }
+                if (revealPending == key)
+                {
+                    dcad_gui_set_scroll_here_y(0.5f);
+                    revealPending = null;
+                }
                 immutable parentDir = dirName(key);
                 rowInteractions(e.path, key, parentDir == "." ? "" : parentDir);
             }
@@ -1680,6 +1766,20 @@ void guiMain(string[] args)
     Element[] dimElements;        // element boxes at rest, for the overlay
     int hoverDimPart = -1;        // part under the mouse (picked in the render)
     AngleMark[] hoverAngles;      // non-right angles of that part (rest pose)
+    FeatureEdge[] soloFeatures;   // feature quotes of a single-element view
+    FeatureEdge[] hoverFeatures;  // feature quotes of the hovered piece
+
+    /// Feature dimensions (tenon, mortise, shoulders) of a shape, from its
+    /// tessellation. `box` is the shape's bounding box.
+    FeatureEdge[] featuresOf(const(void)* shape, double[6] box)
+    {
+        if (shape is null) return null;
+        DcadMesh m;
+        if (dcad_mesh_shape(shape, deflection, &m) != 0) return null;
+        scope(exit) dcad_mesh_free(&m);
+        immutable n = cast(size_t) m.triangles * 9;
+        return featureEdges(m.vertices[0 .. n], m.normals[0 .. n], box);
+    }
     int hoverAnglesPart = -2;
     double[] poseOffsets;         // current per-part offsets (3 per part)
     bool animPlaying;
@@ -1716,6 +1816,29 @@ void guiMain(string[] args)
                 }
                 immutable tris = viewport.setParts(ptrs, deflection);
                 dlog("applied %s: %d parts, %d shapes meshed, %d triangles", currentFile, count, ptrs.length, tris);
+                immutable clickId = environment.get("DCAD_DEBUG_CLICK_ID", "");
+                if (clickId.length)
+                    foreach (pi; 0 .. count)
+                        if (host.animPartId(cast(int) pi) == clickId)
+                        {
+                            openPartSource(cast(int) pi);
+                            dlog("debug click %s -> current file %s", clickId, currentFile);
+                            break;
+                        }
+                if (debugEnabled)
+                {
+                    bool[string] sources;
+                    size_t without;
+                    foreach (pi; 0 .. count)
+                    {
+                        auto src = host.animPartSource(cast(int) pi);
+                        if (src.length) sources[src] = true; else ++without;
+                        if (environment.get("DCAD_DEBUG_SOURCES", "") == "1")
+                            dlog("part %d %s -> %s", pi, host.animPartId(cast(int) pi), src);
+                    }
+                    dlog("part sources: %d distinct files, %d parts without: %s",
+                         sources.length, without, sources.keys);
+                }
                 float[4][] colors;
                 foreach (i; 0 .. count)
                 {
@@ -1764,6 +1887,29 @@ void guiMain(string[] args)
             else
                 dimElements ~= Element(baseName(currentFile),
                                        currentShape.bounds());
+            soloFeatures = null;
+            hoverFeatures = null;
+            if (dimElements.length == 1)
+            {
+                const(void)* soloShape;
+                if (hasAnimation)
+                {
+                    foreach (i; 0 .. count)
+                        if (host.animPartShape(i) !is null)
+                        {
+                            soloShape = host.animPartShape(i);
+                            break;
+                        }
+                }
+                else
+                    soloShape = cast(const(void)*)&currentShape.native();
+                soloFeatures = featuresOf(soloShape, dimElements[0].box);
+                dlog("feature quotes of %s: %d", currentFile, soloFeatures.length);
+                foreach (f; soloFeatures)
+                    dlog("  feature %.1f along %s at (%.0f, %.0f, %.0f)", f.length,
+                         f.b[0] != f.a[0] ? "X" : f.b[1] != f.a[1] ? "Y" : "Z",
+                         f.a[0], f.a[1], f.a[2]);
+            }
             lastError = null;
             showError = false;
         }
@@ -3075,6 +3221,21 @@ void guiMain(string[] args)
             dcad_gui_get_window_pos(&x, &y);
             dcad_gui_get_window_size(&w, &h);
 
+            // History: back and forward through the files shown here.
+            dcad_gui_begin_disabled(navBack.length == 0 ? 1 : 0);
+            if (dcad_gui_button("<##navback") != 0) navigateHistory(true);
+            dcad_gui_end_disabled();
+            dcad_gui_set_item_tooltip(navBack.length
+                ? ("Back to " ~ navBack[$ - 1]).toStringz : "Back".toStringz);
+            dcad_gui_same_line();
+            dcad_gui_begin_disabled(navForward.length == 0 ? 1 : 0);
+            if (dcad_gui_button(">##navforward") != 0) navigateHistory(false);
+            dcad_gui_end_disabled();
+            dcad_gui_set_item_tooltip(navForward.length
+                ? ("Forward to " ~ navForward[$ - 1]).toStringz
+                : "Forward".toStringz);
+            dcad_gui_same_line();
+
             // Row 1: standard views, with Fit and a full camera reset.
             if (iconButton(iconFit, "Fit all")) viewport.fitAll();
             dcad_gui_same_line();
@@ -3110,7 +3271,7 @@ void guiMain(string[] args)
                 viewport.setOrthographic(!viewport.orthographicEnabled());
             dcad_gui_same_line();
             if (toggleIconButton(iconDims,
-                    "Dimensions: element sizes and gaps between elements (mm)",
+                    "Detail quotes: every element's size and the gaps between elements (mm)",
                     showDims))
                 showDims = !showDims;
             dcad_gui_same_line();
@@ -3240,9 +3401,32 @@ void guiMain(string[] args)
                 if (uv.length == 2)
                     viewport.requestPick(uv[0].to!float, uv[1].to!float);
             }
+            // A click (press and release in place, no orbit drag) on the
+            // highlighted piece opens the file that builds it, which shows it
+            // alone in the preview.
+            if (dcad_gui_mouse_clicked(mouseLeft) != 0 && hoverDimPart >= 0
+                && dcad_gui_is_window_hovered() && !uiCaptured)
+            {
+                partPressed = true;
+                partPressIndex = hoverDimPart;
+                dcad_gui_get_mouse_pos(&partPressX, &partPressY);
+            }
+            if (partPressed && dcad_gui_mouse_down(mouseLeft) == 0)
+            {
+                partPressed = false;
+                float rx, ry;
+                dcad_gui_get_mouse_pos(&rx, &ry);
+                immutable moved = (rx - partPressX) * (rx - partPressX)
+                                + (ry - partPressY) * (ry - partPressY);
+                if (moved < px(5) * px(5) && partPressIndex >= 0)
+                    openPartSource(partPressIndex);
+            }
             viewport.render(pw, ph);
             if (probe.length && dimElements.length)
-                dlog("pick probe %s -> part %d", probe, viewport.pickedPartIndex());
+                dlog("pick probe %s -> part %d (%s, source %s)", probe,
+                     viewport.pickedPartIndex(),
+                     host.animPartId(viewport.pickedPartIndex()),
+                     host.animPartSource(viewport.pickedPartIndex()));
             hoveredPart = viewport.pickedPartIndex();
             hoverDimPart = hoveredPart;
             viewport.setHighlightPart(hoveredPart);
@@ -3310,7 +3494,11 @@ void guiMain(string[] args)
                     format("%.1f s", el).toStringz);
             }
 
-            if ((showDims || hoverDimPart >= 0) && dimElements.length)
+            // Quotes: always the overall size (one element: its own size; an
+            // assembly: the global size). The Dimensions toggle adds the detail,
+            // each element's size and the gaps between them, and hovering a piece
+            // shows that piece's quotes. Nothing else, so the view stays readable.
+            if (dimElements.length)
             {
                 // Boxes follow the animation: add the part's current offset.
                 Element[] posed;
@@ -3359,14 +3547,13 @@ void guiMain(string[] args)
                                           (ay + by) / 2 - px(8),
                                           label.toStringz, r, g, bl, 1);
                 }
-                if (showDims)
+                if (showDims && posed.length > 1)
                 {
                 // Gaps between elements (blue).
                 foreach (gap; gapsBetween(posed))
                     dimLine(gap.from, gap.to, formatMm(gap.distance),
                             0.0f, 0.40f, 0.80f);
                 // Each element's own size (grey): width x depth x height.
-                if (posed.length > 1)
                     foreach (e; posed)
                     {
                         float sx, sy;
@@ -3380,7 +3567,13 @@ void guiMain(string[] args)
                                  ~ formatMm(size(e.box, 2))).toStringz,
                                 0.30f, 0.30f, 0.30f, 1);
                     }
-                // Overall size along three edges of the bounding box (red).
+                }
+                // Overall size along three edges of the bounding box (red): the
+                // element's own size, or the global size of an assembly. While a
+                // piece is hovered its own quotes take over, so the two sets
+                // never pile up.
+                if (hoverDimPart < 0 || showDims)
+                {
                 auto all = union_(posed);
                 dimLine([all[0], all[1], all[2]], [all[3], all[1], all[2]],
                         formatMm(size(all, 0)), 0.75f, 0.15f, 0.15f);
@@ -3390,6 +3583,13 @@ void guiMain(string[] args)
                         formatMm(size(all, 2)), 0.75f, 0.15f, 0.15f);
                 }
 
+                // A single element also shows its features: a tenon's size, a
+                // mortise, a shoulder (teal).
+                if (dimElements.length == 1)
+                    foreach (f; soloFeatures)
+                        dimLine(f.a, f.b, formatMm(f.length),
+                                0.10f, 0.50f, 0.45f);
+
                 // Hovering a part in the list shows all of its dimensions,
                 // even with the Dimensions overlay off: its three sizes
                 // (orange) and the clear gaps to its neighbours (blue).
@@ -3397,11 +3597,20 @@ void guiMain(string[] args)
                 {
                     immutable hp = cast(size_t) hoverDimPart;
                     immutable bx = posed[hp].box;
-                    if (!showDims)
-                        foreach (gap; gapsBetween(posed))
-                            if (gap.a == hp || gap.b == hp)
-                                dimLine(gap.from, gap.to, formatMm(gap.distance),
-                                        0.0f, 0.40f, 0.80f);
+                    // In a big assembly the hovered piece shows only its name
+                    // and three sizes: gaps to every neighbour and every odd
+                    // angle would bury it. A small assembly keeps the three
+                    // nearest gaps and the angles.
+                    immutable crowded = posed.length > 12;
+                    if (!showDims && !crowded)
+                    {
+                        auto near = gapsBetween(posed).filter!(
+                            g => g.a == hp || g.b == hp).array;
+                        near.sort!((x, y) => x.distance < y.distance);
+                        foreach (gap; near[0 .. near.length < 3 ? near.length : 3])
+                            dimLine(gap.from, gap.to, formatMm(gap.distance),
+                                    0.0f, 0.40f, 0.80f);
+                    }
                     dimLine([bx[0], bx[1], bx[2]], [bx[3], bx[1], bx[2]],
                             formatMm(size(bx, 0)), 0.90f, 0.45f, 0.0f);
                     dimLine([bx[3], bx[1], bx[2]], [bx[3], bx[4], bx[2]],
@@ -3409,10 +3618,12 @@ void guiMain(string[] args)
                     dimLine([bx[0], bx[1], bx[2]], [bx[0], bx[1], bx[5]],
                             formatMm(size(bx, 2)), 0.90f, 0.45f, 0.0f);
                     // Every angle that is not 90 degrees, at its edge.
-                    if (hoverAnglesPart != hoverDimPart)
+                    if (!crowded && hoverAnglesPart != hoverDimPart)
                     {
                         hoverAnglesPart = hoverDimPart;
                         hoverAngles = null;
+                        hoverFeatures = featuresOf(host.animPartShape(hoverDimPart),
+                                                   dimElements[hoverDimPart].box);
                         auto shape = host.animPartShape(hoverDimPart);
                         if (shape !is null)
                         {
@@ -3430,7 +3641,12 @@ void guiMain(string[] args)
                     immutable po = poseOffsets.length >= (hp + 1) * 3
                         ? [poseOffsets[hp * 3], poseOffsets[hp * 3 + 1],
                            poseOffsets[hp * 3 + 2]] : [0.0, 0.0, 0.0];
-                    foreach (mark; hoverAngles)
+                    if (!crowded)
+                        foreach (f; hoverFeatures)
+                            dimLine([f.a[0] + po[0], f.a[1] + po[1], f.a[2] + po[2]],
+                                    [f.b[0] + po[0], f.b[1] + po[1], f.b[2] + po[2]],
+                                    formatMm(f.length), 0.10f, 0.50f, 0.45f);
+                    foreach (mark; crowded ? null : hoverAngles)
                     {
                         double[3] mid = [
                             (mark.a[0] + mark.b[0]) / 2 + po[0],

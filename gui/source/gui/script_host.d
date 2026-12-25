@@ -134,6 +134,7 @@ private __gshared void** g_animShapePtrs;
 private __gshared char** g_animNames;
 private __gshared char** g_animIds;
 private __gshared char** g_animMaterials;
+private __gshared char** g_animSources;
 private __gshared size_t g_animShapeCount;
 private __gshared double* g_poseData;
 private __gshared size_t g_poseFrames;
@@ -152,6 +153,7 @@ private void captureAnimation(Parts, Poses)(Parts parts, Poses poses)
         g_animNames = cast(char**) malloc(np * size_t.sizeof);
         g_animIds = cast(char**) malloc(np * size_t.sizeof);
         g_animMaterials = cast(char**) malloc(np * size_t.sizeof);
+        g_animSources = cast(char**) malloc(np * size_t.sizeof);
     }
     if (nf > 0 && np > 0)
     {
@@ -203,6 +205,21 @@ private void captureAnimation(Parts, Poses)(Parts parts, Poses poses)
                 name[material.length] = 0;
             }
             g_animMaterials[i] = name;
+        }
+        if (g_animSources !is null)
+        {
+            // The project-relative file that builds this piece (optional
+            // `source` field of the part), so a click can open it.
+            string source;
+            static if (is(typeof(p.source) == string))
+                source = p.source;
+            auto name = cast(char*) malloc(source.length + 1);
+            if (name !is null)
+            {
+                memcpy(name, source.ptr, source.length);
+                name[source.length] = 0;
+            }
+            g_animSources[i] = name;
         }
         if (g_poseData !is null)
             foreach (fi, pose; poses)
@@ -312,6 +329,12 @@ extern(C) export const(char)* dcad_anim_part_id(int i)
     return g_animIds[i];
 }
 
+extern(C) export const(char)* dcad_anim_part_source(int i)
+{
+    if (i < 0 || i >= g_animShapeCount || g_animSources is null) return null;
+    return g_animSources[i];
+}
+
 /// Linear interpolation between keyframes, written as dx/dy/dz per part.
 extern(C) export const(char)* dcad_anim_part_material(int i)
 {
@@ -365,6 +388,13 @@ extern(C) export void dcad_anim_free()
         free(g_animMaterials);
     }
     g_animMaterials = null;
+    if (g_animSources !is null)
+    {
+        foreach (i; 0 .. g_animShapeCount)
+            if (g_animSources[i] !is null) free(g_animSources[i]);
+        free(g_animSources);
+    }
+    g_animSources = null;
     if (g_poseData !is null) free(g_poseData);
     g_animShapePtrs = null;
     g_animNames = null;
@@ -390,7 +420,7 @@ private enum moduleDecl = ctRegex!`(?m)^\s*module\s+[\w.]+\s*;`;
 
 // Bump this whenever the generated wrapper ABI or compile flags change. It is
 // part of the key for plugins precompiled at release-build time.
-private enum string pluginCacheVersion = "dcad-plugin-key-v8";
+private enum string pluginCacheVersion = "dcad-plugin-key-v9";
 
 private void hashByte(ref ulong hash, ubyte b)
 {
@@ -874,6 +904,7 @@ public:
                     ~ "_dcad_script_material\n_dcad_anim_part_count\n"
                     ~ "_dcad_anim_part_shape\n_dcad_anim_part_name\n"
                     ~ "_dcad_anim_part_id\n_dcad_anim_part_material\n"
+                    ~ "_dcad_anim_part_source\n"
                     ~ "_dcad_anim_pose\n_dcad_anim_free\n");
             cmd ~= ["-L-exported_symbols_list", "-L" ~ exportsFile];
         }
@@ -975,6 +1006,17 @@ public:
         if (!lib.loaded || isBusy) return null;
         alias Fn = extern(C) const(char)* function(int);
         auto fn = cast(Fn) lib.symbol("dcad_anim_part_material");
+        if (fn is null) return null;
+        auto p = fn(i);
+        return p is null ? null : fromStringz(p).idup;
+    }
+
+    /// Project-relative source file of the piece (module path), or empty.
+    string animPartSource(int i)
+    {
+        if (!lib.loaded || isBusy) return null;
+        alias Fn = extern(C) const(char)* function(int);
+        auto fn = cast(Fn) lib.symbol("dcad_anim_part_source");
         if (fn is null) return null;
         auto p = fn(i);
         return p is null ? null : fromStringz(p).idup;

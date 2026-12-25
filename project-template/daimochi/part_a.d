@@ -8,7 +8,11 @@
 module part_a;
 
 import dcad.shape : Shape;
-import utils : block, unionAll;
+import utils : block, unionAll, sourceFile;
+
+/// The file that builds this piece. Parts carry it so a click in the
+/// preview opens exactly this file.
+enum source = sourceFile(__MODULE__);
 
 Shape build()
 {

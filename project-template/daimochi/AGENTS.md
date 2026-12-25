@@ -31,7 +31,7 @@ A parent imports its children's `assembly.d` and `motion.d`; nothing else
 imports them. A directory may also contain sub-directories with the same
 layout (module path `parent.child.assembly`).
 
-## The three rules (always apply them)
+## The four rules (always apply them)
 
 1. **An element is ONE thing; repetition happens one level up.** An element's
    `assembly.d` builds a single instance. If a pad, joist, stud or window must
@@ -49,13 +49,30 @@ layout (module path `parent.child.assembly`).
    apart (a take-apart loop): its own parts separate, and its children's
    motions are combined. Running `motion.d` shows the animation of that
    element alone. The root has one too (`motion.d` beside `main.d`).
+4. **Exactly one file per piece.** Every distinct piece the model makes has
+   its own `.d` file, and every piece file builds exactly one piece. Identical
+   copies (the left and right post, the four corner planks) are placements of
+   the same piece: one file, placed several times by the assembly. A variant
+   with different geometry (a mirrored beam, a plank with a mortise) is a
+   different piece and gets its own file. Never inline a piece in
+   `assembly.d`, never put two pieces in one file. Each piece file exports
+   `enum source = sourceFile(__MODULE__);` and the assembly hands it to the
+   part (5th field of `NamedPart`): clicking a piece in the preview opens that
+   exact file and shows the piece alone. When you change a piece, edit only its
+   file (the assembly just places it); when you add one, create its file first,
+   then place it. A piece file must read well on its own: real size at the
+   origin via `build()`, its material via `dcadMaterial()`, and a human name in
+   the `NamedPart` that places it. Geometry shared by several piece files
+   (polygons, a parametric builder) goes in the element's `builders.d`, which
+   builds no piece itself.
 
 ## Files of an element (directory `<name>/`)
 
 | File | Role | Module name |
 |---|---|---|
 | `dimensions.d` | The numbers: sizes, offsets, spacing. Nothing else holds a literal. | `<name>.dimensions` |
-| `<leaf>.d` | One shape builder per kind of piece, at the origin, with `build()`. | `<name>.<leaf>` |
+| `<leaf>.d` | ONE piece, at the origin, with `build()` and `source`. | `<name>.<leaf>` |
+| `builders.d` | Optional shared geometry for several leaves; builds no piece. | `<name>.builders` |
 | `assembly.d` | ONE instance of the element: its leaves and/or child elements. | `<name>.assembly` |
 | `motion.d` | The take-apart keyframes of the element. | `<name>.motion` |
 
@@ -86,8 +103,11 @@ enum double basementTop = plankZ + 27.0;       // where the next layer lands
 ```d
 module basement.plank;
 import dcad.shape : Shape;
-import utils : block;
+import utils : block, sourceFile;
 import basement.dimensions : plankLength, plankWidth, plankThickness;
+
+/// This file, carried by the parts built from it so a click opens it.
+enum source = sourceFile(__MODULE__);
 
 Shape douglasPlank() { return block(0, 0, 0, plankLength, plankWidth, plankThickness); }
 
@@ -102,12 +122,16 @@ Shape build() { return douglasPlank(); }
 module basement.assembly;
 import dcad.shape : Shape;
 import utils : NamedPart, moved, assemble;
+import basement.concrete : concreteBlock, concreteSource = source;
+import basement.plank : douglasPlank, plankSource = source;
 
 NamedPart[] parts()
 {
     return [
-        NamedPart("concrete", "Concrete block", concreteBlock(), "concrete"),
-        NamedPart("plank", "Douglas plank", moved(douglasPlank(), 0, 0, plankZ), "wood"),
+        NamedPart("concrete", "Concrete block", concreteBlock(), "concrete",
+                  concreteSource),
+        NamedPart("plank", "Douglas plank", moved(douglasPlank(), 0, 0, plankZ),
+                  "wood", plankSource),
     ];
 }
 
@@ -116,7 +140,8 @@ NamedPart[] dcadParts() { return parts(); }
 ```
 
 Ids are short and unique inside the element (`concrete`, `plank`); names are
-human. The optional fourth field is the material (see Materials).
+human. The optional fourth field is the material (see Materials); the fifth
+is the piece's `source` file.
 
 **`motion.d`** — keyframes in the element's own ids, built with `splitLoop`:
 
@@ -197,8 +222,8 @@ Pose[] dcadPoses()       { return poses(); }      // from the root motion.d
 
 1. Make the directory `<name>/` (lower-case, singular, one word if possible).
 2. `dimensions.d` first: all sizes and the surface the next layer lands on.
-3. One leaf file per kind of piece, at the origin, each with `build()` that
-   shows just that piece.
+3. Exactly one leaf file per distinct piece, at the origin, each with
+   `build()` that shows just that piece, `dcadMaterial()` and `source`.
 4. `assembly.d`: ONE instance, with `parts()`, `build()`, `dcadParts()`. If the
    thing repeats, it does not repeat here: create the parent that repeats it.
 5. `motion.d`: `poses()` (5 frames via `splitLoop`), plus `dcadParts()` and

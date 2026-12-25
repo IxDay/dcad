@@ -228,6 +228,102 @@ AngleMark[] oddAngles(const(float)[] verts, const(float)[] normals,
     return kept;
 }
 
+
+/// An axis-aligned edge of a part worth a dimension line.
+struct FeatureEdge
+{
+    double[3] a;
+    double[3] b;
+    double length;
+}
+
+/**
+ * The dimensions that describe a part's features: every straight, axis-aligned
+ * edge of the skeleton (a tenon's width, a mortise's depth, a shoulder), merged
+ * along its line and listed once per distinct length and axis. Edges as long as
+ * the part's overall size are left out (the overall quotes already show them),
+ * as are slivers under 1 mm. `overall` is the part's bounding box
+ * (xmin, ymin, zmin, xmax, ymax, zmax).
+ */
+FeatureEdge[] featureEdges(const(float)[] verts, const(float)[] normals,
+                           double[6] overall, size_t maxEdges = 14)
+{
+    import std.format : format;
+
+    struct Seg { double lo, hi; }
+    struct Line { int axis; double c1, c2; Seg[] segs; }
+    Line[string] lines;
+
+    foreach (ref e; buildEdges(verts, normals))
+    {
+        bool sharp = e.count == 1;
+        if (e.count == 2)
+        {
+            immutable c = dot(e.n[0], e.n[1]);
+            immutable theta = acos(c < -1 ? -1 : c > 1 ? 1 : c) * 180.0 / PI;
+            sharp = theta >= 45.0;
+        }
+        if (!sharp) continue;
+        immutable d = sub(e.q, e.p);
+        immutable len = norm(d);
+        if (len < 1e-6) continue;
+        int axis = -1;
+        foreach (k; 0 .. 3)
+            if (abs(d[k]) > 0.9995 * len) axis = k;
+        if (axis < 0) continue;
+        immutable c1 = e.p[(axis + 1) % 3];
+        immutable c2 = e.p[(axis + 2) % 3];
+        immutable key = format("%d|%d|%d", axis, cast(long) round(c1 / 0.05),
+                               cast(long) round(c2 / 0.05));
+        immutable lo = e.p[axis] < e.q[axis] ? e.p[axis] : e.q[axis];
+        immutable hi = e.p[axis] < e.q[axis] ? e.q[axis] : e.p[axis];
+        auto l = key in lines;
+        if (l is null) lines[key] = Line(axis, c1, c2, [Seg(lo, hi)]);
+        else l.segs ~= Seg(lo, hi);
+    }
+
+    FeatureEdge[string] chosen;
+    foreach (ref l; lines)
+    {
+        l.segs.sort!((a, b) => a.lo < b.lo);
+        Seg cur = l.segs[0];
+        void emit(Seg s)
+        {
+            immutable length = s.hi - s.lo;
+            if (length < 1.0) return;
+            if (abs(length - (overall[l.axis + 3] - overall[l.axis])) < 0.5)
+                return;
+            immutable key = format("%d|%d", l.axis, cast(long) round(length * 2));
+            double[3] a, b;
+            a[l.axis] = s.lo; b[l.axis] = s.hi;
+            a[(l.axis + 1) % 3] = b[(l.axis + 1) % 3] = l.c1;
+            a[(l.axis + 2) % 3] = b[(l.axis + 2) % 3] = l.c2;
+            auto have = key in chosen;
+            // Deterministic pick among equal edges: the one nearest the origin.
+            if (have is null || a[0] + a[1] + a[2] < have.a[0] + have.a[1] + have.a[2])
+                chosen[key] = FeatureEdge(a, b, length);
+        }
+        foreach (s; l.segs[1 .. $])
+        {
+            if (s.lo <= cur.hi + 0.05)
+            {
+                if (s.hi > cur.hi) cur.hi = s.hi;
+            }
+            else
+            {
+                emit(cur);
+                cur = s;
+            }
+        }
+        emit(cur);
+    }
+
+    auto result = chosen.values;
+    result.sort!((a, b) => a.length > b.length);
+    if (result.length > maxEdges) result.length = maxEdges;
+    return result;
+}
+
 /// "75" or "112.5" with a degree sign.
 string formatDegrees(double value)
 {
@@ -272,5 +368,6 @@ unittest
         0,0,10, 10,10,10, 10,0,10,  0,0,10, 0,10,10, 10,10,10, // top
     ];
     assert(oddAngles(box, null).length == 0);
+    assert(featureEdges(box, null, [0.0, 0, 0, 10, 10, 10]).length == 0);
     assert(formatDegrees(45.0) == "45°");
 }

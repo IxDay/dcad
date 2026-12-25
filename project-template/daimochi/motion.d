@@ -34,7 +34,8 @@ NamedPart[] posedParts(NamedPart[] closed, Pose pose)
     {
         auto offset = pose[part.id];
         result ~= NamedPart(part.id, part.name,
-                            moved(part.shape, offset[0], offset[1], offset[2]));
+                            moved(part.shape, offset[0], offset[1], offset[2]),
+                            part.material, part.source);
     }
     return result;
 }

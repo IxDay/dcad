@@ -10,17 +10,17 @@ import dcad.shape : Shape;
 import utils : NamedPart, compound;
 import dimensions;
 import motion : allPoses, posedParts;
-import part_a : makePartA = build;
-import part_b : makePartB = build;
-import key : makeKey = build;
+import part_a : makePartA = build, partASource = source;
+import part_b : makePartB = build, partBSource = source;
+import key : makeKey = build, keySource = source;
 
 /// The closed joint, with stable ids shared by the animation and parts list.
 NamedPart[] daimochiParts()
 {
     return [
-        NamedPart("part-a", "Receiving beam", makePartA()),
-        NamedPart("part-b", "Shelved beam", makePartB()),
-        NamedPart("key", "Komisen key", makeKey()),
+        NamedPart("part-a", "Receiving beam", makePartA(), "wood", partASource),
+        NamedPart("part-b", "Shelved beam", makePartB(), "wood", partBSource),
+        NamedPart("key", "Komisen key", makeKey(), "wood", keySource),
     ];
 }
 

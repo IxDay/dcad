@@ -91,7 +91,8 @@ jobs:
           # wrapper executable.
           let rust_lld = (glob C:/dcad/lld/**/rust-lld.exe | first)
           cp $rust_lld C:/dcad/lld/bin/lld-link.exe
-          $"DCAD_LLD_LINK=(C:/dcad/lld/bin/lld-link.exe | path expand)\n" | save --append $env.GITHUB_ENV
+          let link = ("C:/dcad/lld/bin/lld-link.exe" | path expand)
+          $"DCAD_LLD_LINK=($link)\n" | save --append $env.GITHUB_ENV
 
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'

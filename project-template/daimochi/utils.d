@@ -98,6 +98,17 @@ struct NamedPart
     Shape shape;
     /// Optional look: a preset ("concrete", "bitumen", "wood", "steel", ...) or "#rrggbb".
     string material;
+    /// The file that builds the piece (`sourceFile(__MODULE__)` of its leaf
+    /// module). Clicking the piece in the preview opens it.
+    string source;
+}
+
+/// Project-relative path of a module's file: "basement.plank" becomes
+/// "basement/plank.d". Every piece file exports `enum source = sourceFile(__MODULE__);`.
+string sourceFile(string mod)
+{
+    import std.array : replace;
+    return mod.replace(".", "/") ~ ".d";
 }
 
 /// Prefix every part id with its element name: "pad-fl" -> "basement/pad-fl".
@@ -108,7 +119,7 @@ NamedPart[] prefixed(string element, NamedPart[] parts)
     NamedPart[] result;
     foreach (part; parts)
         result ~= NamedPart(element ~ "/" ~ part.id, part.name, part.shape,
-                           part.material);
+                           part.material, part.source);
     return result;
 }
 
@@ -120,7 +131,7 @@ NamedPart[] shifted(NamedPart[] parts, double dx, double dy, double dz)
     NamedPart[] result;
     foreach (part; parts)
         result ~= NamedPart(part.id, part.name, moved(part.shape, dx, dy, dz),
-                           part.material);
+                           part.material, part.source);
     return result;
 }
 
