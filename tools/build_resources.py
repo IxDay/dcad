@@ -95,6 +95,20 @@ def release_gui_binary():
     return target
 
 
+def run_install_name_tool(cmd, **kw):
+    """install_name_tool with one retry: some Mach-O files are rejected right
+    after an earlier edit; re-signing normalises the file, then the edit works."""
+    check = kw.pop("check", False)
+    result = subprocess.run(cmd, **kw)
+    if result.returncode != 0 and shutil.which("codesign"):
+        subprocess.run(["codesign", "--force", "--sign", "-", str(cmd[-1])],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        result = subprocess.run(cmd, **kw)
+    if check and result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, cmd)
+    return result
+
+
 def stage_runtime_files(stage, gui_binary):
     """Keep a plain copy of the payload for the macOS .app bundle.
 
@@ -165,25 +179,16 @@ def macos_libraries(stage):
     if not copied:
         return False
 
-    for path in copied:
-        remove_signature(path)
-        subprocess.run(["install_name_tool", "-id", "@rpath/" + path.name,
-                        str(path)], check=True)
-        output = subprocess.run(["otool", "-L", str(path)], check=True,
-                                capture_output=True, text=True).stdout
-        for line in output.splitlines()[1:]:
-            old = line.strip().split()[0]
-            if not any(marker in old for marker in (
-                    "opencascade", "glfw", "tbb", "freetype", "brotli",
-                    "libpng", "hwloc", "/lib/libTK")):
-                continue
-            replacement = "@rpath/" + Path(old).name
-            if old != replacement:
-                subprocess.run(["install_name_tool", "-change", old,
-                                replacement, str(path)], check=True)
-
-    # Reproduce the symlink names under the relocated versioned files. Files
-    # are copied rather than symlinked so ZIP extraction works everywhere.
+    # Every output file (the versioned dylib and each alias) is edited by ONE
+    # install_name_tool call: a second edit of an already edited dylib is what
+    # the Xcode tool rejects ("link edit information does not fill the
+    # __LINKEDIT segment"). Aliases are real copies rather than symlinks so ZIP
+    # extraction works everywhere, and each gets its own install name;
+    # otherwise dyld resolves an alias request and then loads the versioned
+    # file too, creating two independent OCCT statics.
+    bundled_markers = ("opencascade", "glfw", "tbb", "freetype", "brotli",
+                       "libpng", "hwloc", "/lib/libTK")
+    outputs = []
     for path in copied:
         names = set(aliases.get(path.name, ()))
         stem = path.name.split(".")
@@ -191,16 +196,26 @@ def macos_libraries(stage):
             names.add(stem[0] + ".dylib")
         if path.name.startswith("libglfw."):
             names.add("libglfw.dylib")
-        for name in names:
-            if name != path.name:
-                shutil.copy2(path, lib / name)
-
-    # Compatibility aliases are real copies rather than symlinks. Give each one
-    # its own install name; otherwise dyld resolves an alias request and then
-    # loads the versioned file too, creating two independent OCCT statics.
-    for path in sorted(lib.glob("*.dylib")):
-        subprocess.run(["install_name_tool", "-id", "@rpath/" + path.name,
-                        str(path)], check=True)
+        names.add(path.name)
+        changes = []
+        output = subprocess.run(["otool", "-L", str(path)], check=True,
+                                capture_output=True, text=True).stdout
+        for line in output.splitlines()[1:]:
+            old = line.strip().split()[0]
+            if not any(marker in old for marker in bundled_markers):
+                continue
+            replacement = "@rpath/" + Path(old).name
+            if old != replacement:
+                changes += ["-change", old, replacement]
+        for name in sorted(names):
+            dest = lib / name
+            if dest != path:
+                shutil.copy2(path, dest)     # copy before `path` is edited
+            outputs.append((dest, changes))
+    for dest, changes in outputs:
+        remove_signature(dest)
+        run_install_name_tool(["install_name_tool", "-id", "@rpath/" + dest.name,
+                        *changes, str(dest)], check=True)
 
     # install_name_tool invalidates the Homebrew signatures. A plugin loaded
     # with dlopen resolves these staged dylibs through @rpath and dyld kills
@@ -347,7 +362,7 @@ def macos_finalize_plugin(path):
             if old != new:
                 changes.append((old, new))
     for old, new in changes:
-        subprocess.run(["install_name_tool", "-change", old, new, str(path)],
+        run_install_name_tool(["install_name_tool", "-change", old, new, str(path)],
                        check=True)
     # A plugin that resolves OCCT through Homebrew while the host uses the
     # bundled copies meshes shapes across two independent OCCT states.
@@ -355,12 +370,12 @@ def macos_finalize_plugin(path):
         if (rpath.startswith("/opt/homebrew") or
                 rpath.startswith("/usr/local") or
                 "resource-stage" in rpath):
-            subprocess.run(["install_name_tool", "-delete_rpath", rpath,
+            run_install_name_tool(["install_name_tool", "-delete_rpath", rpath,
                             str(path)], check=False)
     if "@loader_path/lib" not in macho_rpaths(path):
-        subprocess.run(["install_name_tool", "-add_rpath", "@loader_path/lib",
+        run_install_name_tool(["install_name_tool", "-add_rpath", "@loader_path/lib",
                         str(path)], check=True)
-    subprocess.run(["install_name_tool", "-id", "@rpath/" + path.name,
+    run_install_name_tool(["install_name_tool", "-id", "@rpath/" + path.name,
                     str(path)], check=True)
     if shutil.which("codesign"):
         subprocess.run(["codesign", "--force", "--sign", "-", str(path)],
@@ -576,7 +591,7 @@ def relocate_macho(path, lib):
         else "@loader_path"
     remove_signature(path)
     if rpath not in macho_rpaths(path):
-        subprocess.run(["install_name_tool", "-add_rpath", rpath, str(path)],
+        run_install_name_tool(["install_name_tool", "-add_rpath", rpath, str(path)],
                        check=True)
     for dep in macho_dependencies(path):
         target = lib / dep.name
@@ -585,7 +600,7 @@ def relocate_macho(path, lib):
             relocate_macho(target, lib)
         new = "@rpath/" + dep.name
         if str(dep) != new:
-            subprocess.run(["install_name_tool", "-change", str(dep), new,
+            run_install_name_tool(["install_name_tool", "-change", str(dep), new,
                             str(path)], check=True)
 
 
