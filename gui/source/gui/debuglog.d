@@ -122,7 +122,7 @@ string[] initDebug(string[] args)
         dlog("dcad debug log started: %s", g_path);
         dlog("args: %s", args);
         dlog("cwd: %s", cwdOrEmpty());
-        stderr.fputsLine("debug mode: logging to " ~ g_path);
+        fputsLine("debug mode: logging to " ~ g_path);
     }
     // Self-test of the crash reporter: DCAD_DEBUG_SELFTEST=crash
     if (environment.get("DCAD_DEBUG_SELFTEST", "") == "crash")
@@ -144,10 +144,10 @@ bool handleCrashReportArg(string[] args)
     {
         if (args.length >= 4 && environment.get("DCAD_CRASH_NO_SNAPSHOT", "") != "1")
             appendProcessSnapshot(args[2], args[3]);
-        stderr.fputsLine(prettyReport(terminalPart(readText(args[2]))));
+        fputsLine(prettyReport(terminalPart(readText(args[2]))));
     }
     catch (Exception e)
-        stderr.fputsLine("cannot read crash report " ~ args[2] ~ ": " ~ e.msg);
+        fputsLine("cannot read crash report " ~ args[2] ~ ": " ~ e.msg);
     return true;
 }
 
@@ -304,10 +304,10 @@ void debugPhaseEnd()
 
 // ---------------------------------------------------------------------------
 
-private void fputsLine(typeof(stderr) f, string s)
+private void fputsLine(string s)
 {
-    fputs((s ~ "\n").toStringz, f);
-    fflush(f);
+    fputs((s ~ "\n").toStringz, stderr);
+    fflush(stderr);
 }
 
 private string cwdOrEmpty()
@@ -615,7 +615,7 @@ string dumpException(Throwable t, string where, bool fatal)
                                    ~ timestamp() ~ "-exception.txt");
         import std.file : write;
         write(path, o);
-        stderr.fputsLine(prettyReport(o) ~ "\n(report saved to " ~ path ~ ")");
+        fputsLine(prettyReport(o) ~ "\n(report saved to " ~ path ~ ")");
         return path;
     }
     catch (Throwable) { return null; }
@@ -633,8 +633,8 @@ private void reportPreviousCrashes()
                 reports ~= e.name;
         foreach (report; reports)
         {
-            stderr.fputsLine("\n=== dcad crashed last time (" ~ report ~ ") ===");
-            stderr.fputsLine(prettyReport(terminalPart(readText(report))));
+            fputsLine("\n=== dcad crashed last time (" ~ report ~ ") ===");
+            fputsLine(prettyReport(terminalPart(readText(report))));
             rename(report, report[0 .. $ - 4] ~ ".reported.txt");
         }
     }
