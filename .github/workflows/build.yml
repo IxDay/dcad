@@ -110,6 +110,18 @@ jobs:
           ^sudo apt-get update
           ^sudo apt-get install -y --no-install-recommends ...$packages
 
+      # Homebrew bottles are linked by a recent Xcode; the default Xcode 16.4
+      # install_name_tool refuses them ("link edit information does not fill
+      # the __LINKEDIT segment"). Use the newest Xcode on the image.
+      - name: Select newest Xcode (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          let xcodes = (glob /Applications/Xcode_*.app | sort --natural)
+          print $xcodes
+          let newest = ($xcodes | last)
+          ^sudo xcode-select -s $"($newest)/Contents/Developer"
+          ^xcodebuild -version
+
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
         run: ^brew install opencascade glfw
