@@ -59,6 +59,13 @@ int dcad_guarded_transform(const void *shape, int mirrorMode, double rotZDeg,
 /* A TopoDS_Compound holding the given shapes, with no boolean operation. */
 int dcad_make_compound(const void **shapes, int n, void **out);
 
+/* Interference: volume of the common part of `a` translated by `offA` and `b`
+ * translated by `offB` (3 doubles each), and the bounding box of that common
+ * part in six doubles (xmin ymin zmin xmax ymax zmax; may be NULL). Touching
+ * surfaces give a volume of 0. Neither shape is modified. */
+int dcad_overlap(const void *a, const double *offA, const void *b,
+                 const double *offB, double *volume, double *box6);
+
 /* Measurements --------------------------------------------------------- */
 double dcad_volume(const void *shape);
 void   dcad_bbox(const void *shape, double *sixDoubles);

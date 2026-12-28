@@ -165,8 +165,36 @@ NamedPart[] dcadParts() { return basementParts(); }   // makes it runnable
 Pose[] dcadPoses() { return poses(); }
 ```
 
-Every motion has exactly 5 frames (`splitLoop`), so motions combine
-frame-by-frame.
+Between two keyframes every part moves in a straight line (a translation), at
+constant speed. `splitLoop` gives the simple loop of 5 frames (closed, hold,
+exploded, hold, closed): every part goes straight from closed to exploded.
+When parts would hit each other doing that, use `stagedLoop(closed, stage1,
+stage2, ...)`: each stage is a full pose, so parts move in turns (first the
+pin straight out, then the board sideways, then the board away). Motions of
+different lengths combine exactly (`combinePoses` merges their keyframes).
+
+### Motions must not collide
+
+A motion where parts pass through each other is wrong. The `check_motion` tool
+(or `dcad-gui -C <project> --check-motion <file>`) runs the collision
+calculator on a motion file and lists every pair of parts that overlap at any
+point: when it starts (which move, how far along), how far each part had
+travelled, the overlap size, and how far the moving part would have to shift
+along each axis (+X, -Z, ...) to clear the other. Touching faces are fine.
+
+After writing or changing ANY `motion.d`, run `check_motion` on it and on its
+parent's `motion.d`, and fix every reported collision before you finish:
+
+1. Read the report. "MODEL OVERLAP" means two parts already overlap when
+   closed: fix the geometry or placement, not the motion.
+2. For a COLLISION, find a direction in the clearances list that is free for
+   the part that moves more, usually the axis the part was inserted along (a
+   tenon comes out along its tenon, a pin along its hole).
+3. Split the move into translations: move that part along the free axis first
+   (one stage), then sideways or away (next stage), with `stagedLoop`. Parts
+   that block each other move in different stages; parts that do not can share
+   a stage.
+4. Run `check_motion` again. Done only when it reports no collisions.
 
 **A parent repeating and assembling children** (`foundation/assembly.d`):
 
@@ -226,13 +254,14 @@ Pose[] dcadPoses()       { return poses(); }      // from the root motion.d
    `build()` that shows just that piece, `dcadMaterial()` and `source`.
 4. `assembly.d`: ONE instance, with `parts()`, `build()`, `dcadParts()`. If the
    thing repeats, it does not repeat here: create the parent that repeats it.
-5. `motion.d`: `poses()` (5 frames via `splitLoop`), plus `dcadParts()` and
+5. `motion.d`: `poses()` (`splitLoop`, or `stagedLoop` when parts must move in turns), plus `dcadParts()` and
    `dcadPoses()`.
 6. Add the element to its parent's `assembly.d` with `prefixed` and `shifted`,
    and to its parent's `motion.d` with `prefixedPoses` / `combinePoses`.
 7. Nothing outside the element duplicates its numbers: import `dimensions.d`.
 8. Run every file: each leaf, `assembly.d`, `motion.d`, then `main.d`. Each
-   must show its own piece and none may fail.
+   must show its own piece and none may fail. Then run `check_motion` on each
+   `motion.d` (see Motions must not collide).
 
 ## Rules
 

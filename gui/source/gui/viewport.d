@@ -341,6 +341,7 @@ private:
     float[4][] partColors;   // rgb + 1 when the part has its own material
     float[4] meshColor = noMaterial;   // colour of the single (non-part) mesh
     int highlightPart = -1;
+    int highlightPart2 = -1;
     // Part under the mouse, read back from the id pass.
     bool pickRequested;
     float pickU, pickV;
@@ -736,6 +737,7 @@ public:
 
     /// Index of the assembly part highlighted from the parts list (-1 = none).
     void setHighlightPart(int i) { highlightPart = i; }
+    void setHighlightPart2(int i) { highlightPart2 = i; }
 
     /// Ask for the part under a point of the canvas on the next render
     /// (u: 0 = left .. 1 = right, v: 0 = top .. 1 = bottom).
@@ -833,7 +835,7 @@ public:
                 foreach (i, ref p; partMeshes)
                 {
                     glUniform1f(highlightLocs[si],
-                                highlightPart == cast(int) i ? 1f : 0f);
+                                (highlightPart == cast(int) i || highlightPart2 == cast(int) i) ? 1f : 0f);
                     immutable c = i < partColors.length
                         ? partColors[i] : noMaterial;
                     glUniform4f(baseLocs[si], c[0], c[1], c[2], c[3]);

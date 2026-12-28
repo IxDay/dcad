@@ -7,6 +7,7 @@
 module script_host_smoke;
 
 import std.stdio : writeln, stderr, stdout;
+private extern(C) nothrow @nogc void dcad_bbox(const(void)* shape, double* six);
 import core.thread.osthread : Thread;
 import core.time : dur;
 import std.algorithm : startsWith;
@@ -1645,6 +1646,38 @@ int main(string[] args)
         if (!r.cancelled || sw.peek.total!"seconds" > 5)
         {
             stderr.writeln("runBounded ignored cancellation");
+            return 1;
+        }
+    }
+
+    {
+        // Collision calculator on real OCCT solids: A (10 mm cube) slides +X
+        // through B (offset 20 mm), then a detour over the top does not hit.
+        import dcad.collision : PartInfo, Vec3, checkMotion, occtOverlap;
+        import dcad.dsl.workplane : Workplane;
+        auto cubeA = Workplane.create().box(10, 10, 10).shape;
+        auto cubeB = Workplane.create().box(10, 10, 10).shape;
+        double[6] bb;
+        dcad_bbox(cast(const(void)*)&cubeA.native(), bb.ptr);
+        PartInfo[] ps = [PartInfo("a", "A", bb), PartInfo("b", "B", bb)];
+        const(void)*[] shapes = [cast(const(void)*)&cubeA.native(),
+                                 cast(const(void)*)&cubeB.native()];
+        Vec3[][] through = [
+            [[0.0, 0, 0], [20.0, 0, 0]],
+            [[40.0, 0, 0], [20.0, 0, 0]],
+        ];
+        auto hit = checkMotion(ps, through, occtOverlap(shapes));
+        Vec3[][] over = [
+            [[0.0, 0, 0], [20.0, 0, 0]],
+            [[0.0, 0, 15], [20.0, 0, 0]],
+            [[40.0, 0, 15], [20.0, 0, 0]],
+        ];
+        auto clear = checkMotion(ps, over, occtOverlap(shapes));
+        if (hit.collisions != 1 || hit.contacts[0].volume < 100
+            || clear.collisions != 0 || hit.failedChecks != 0)
+        {
+            stderr.writeln("collision calculator on OCCT solids failed: ",
+                           hit.collisions, " ", clear.collisions, " ", hit.failedChecks);
             return 1;
         }
     }

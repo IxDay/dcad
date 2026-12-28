@@ -28,7 +28,9 @@ import std.array : array, join, split;
 import std.conv : to;
 import std.math : abs, cos, exp, sqrt;
 import std.process : environment;
+import core.sync.mutex : Mutex;
 import core.thread.osthread : Thread;
+import std.json : JSONType, parseJSON;
 import core.time : dur, MonoTime;
 
 import gui.agent : AgentBridge, AgentRole, PromptHistory, agentModelName,
@@ -54,6 +56,10 @@ import dcad.occt.topology : dcad_bbox;
 import gui.export_glb : exportGlb, chooseSaveGlb, chooseSaveFile, GlbOptions;
 import gui.export_svg : exportSvg;
 import gui.agentcore.tools : setAgentCodeIntel;
+import gui.cli : CliOptions, extractGlobalOptions;
+import gui.proc : ProcSpec, runBounded;
+import gui.motion_check : handleMotionCheckArg;
+import gui.png : writePng;
 import gui.lsp.agent_tools : LspCodeIntel;
 import gui.lsp.bridge : DLspBridge, LspSnapshot;
 import gui.lsp.protocol : LspDiagnostic;
@@ -512,6 +518,20 @@ void guiMain(string[] args)
     // the repository root is found instead, so `dub run :gui` keeps working.
     // The crash handler's helper: print a saved report, demangled, and exit.
     if (handleCrashReportArg(args)) return;
+    // Global options (-C/--project, --open, --screenshot, --exit-after) work in
+    // every mode; the rest of the parsing sees the usual positional form.
+    auto cli = extractGlobalOptions(args);
+    if (cli.project.length && args.length == 1) args ~= cli.project;
+    {
+        // Headless collision check (agent tool, Collisions button). Handled
+        // before initDebug so it never prints or consumes a crash report.
+        int checkCode;
+        if (handleMotionCheckArg(args, checkCode, cli.project))
+        {
+            import core.stdc.stdlib : exit;
+            exit(checkCode);
+        }
+    }
     args = initDebug(args);
     immutable root = resourceRoot();
     dcad_gui_set_resource_root(root.toStringz);
@@ -534,7 +554,7 @@ void guiMain(string[] args)
         import core.stdc.stdlib : exit;
         // Optional: --shader wood|default, --steps N, --fps F, then the project.
         GlbOptions glb;
-        string projectDir = getcwd();
+        string projectDir = cli.project.length ? cli.project : getcwd();
         for (size_t i = 3; i < args.length; ++i)
         {
             if (args[i] == "--shader" && i + 1 < args.length)
@@ -560,7 +580,8 @@ void guiMain(string[] args)
         import core.stdc.stdlib : exit;
         import std.datetime : Clock;
         import std.stdio : writefln;
-        immutable dir = args.length > 3 ? absolutePath(args[3]) : getcwd();
+        immutable dir = args.length > 3 ? absolutePath(args[3])
+            : cli.project.length ? absolutePath(cli.project) : getcwd();
         immutable active = args.length > 4 ? args[4] : "main.d";
         Project p;
         try p = Project.open(dir);
@@ -572,6 +593,7 @@ void guiMain(string[] args)
         auto probe = new AgentBridge();
         probe.useEmbedded(new AgentNativeTransport());
         probe.open(p.root, p.name);
+        if (cli.newSession) probe.newSession();
         dlog("agent-run: project %s prompt %s", p.root, args[2]);
         if (!probe.send(args[2], active))
         {
@@ -1766,6 +1788,105 @@ void guiMain(string[] args)
     Element[] dimElements;        // element boxes at rest, for the overlay
     int hoverDimPart = -1;        // part under the mouse (picked in the render)
     AngleMark[] hoverAngles;      // non-right angles of that part (rest pose)
+    // Collision check of the current motion (Check collisions button): runs
+    // `dcad-gui --check-motion --json` in a thread and shows the pairs found.
+    struct GuiContact
+    {
+        int a, b;
+        bool atRest;
+        double t, endT, volume;
+        string aName, bName;
+    }
+    GuiContact[] collisionList;
+    bool collisionRunning, collisionShow, collisionReady;
+    string collisionFile, collisionMessage, collisionRaw;
+    int collisionStatus, collisionSel = -1;
+    bool collisionTimedOut;
+    Mutex collisionLock;
+
+    void startCollisionCheck()
+    {
+        if (collisionRunning || !currentFile.length) return;
+        if (collisionLock is null) collisionLock = new Mutex;
+        immutable file = currentFile;
+        immutable root = projectRoot;
+        collisionRunning = true;
+        collisionShow = true;
+        collisionFile = file;
+        collisionSel = -1;
+        collisionList = null;
+        collisionMessage = "Checking " ~ file ~ " (saved version) ...";
+        auto worker = new Thread({
+            import std.file : thisExePath;
+            ProcSpec spec;
+            spec.argv = [thisExePath(), "--check-motion", root, file, "--json"];
+            spec.workDir = root;
+            spec.timeoutSeconds = 300;
+            spec.maxOutput = 256 * 1024;
+            spec.label = "check-motion " ~ file;
+            auto run = runBounded(spec);
+            synchronized (collisionLock)
+            {
+                collisionRaw = run.output;
+                collisionStatus = run.status;
+                collisionTimedOut = run.timedOut;
+                collisionReady = true;
+            }
+        });
+        worker.isDaemon = true;
+        worker.start();
+    }
+
+    void pollCollisionCheck()
+    {
+        if (!collisionRunning || collisionLock is null) return;
+        string raw;
+        int status;
+        bool timedOut;
+        synchronized (collisionLock)
+        {
+            if (!collisionReady) return;
+            collisionReady = false;
+            raw = collisionRaw;
+            status = collisionStatus;
+            timedOut = collisionTimedOut;
+        }
+        collisionRunning = false;
+        collisionList = null;
+        if (timedOut)
+        {
+            collisionMessage = "Collision check timed out (300 s)";
+            return;
+        }
+        try
+        {
+            auto json = parseJSON(raw);
+            if (!json["ok"].boolean)
+            {
+                collisionMessage = "Cannot check: " ~ json["error"].str;
+                return;
+            }
+            foreach (c; json["contacts"].array)
+                collisionList ~= GuiContact(
+                    cast(int) c["a"].integer, cast(int) c["b"].integer,
+                    c["atRest"].type == JSONType.true_,
+                    c["t"].floating, c["endT"].floating, c["volume"].floating,
+                    c["aName"].str, c["bName"].str);
+            immutable n = json["collisions"].integer;
+            collisionMessage = n == 0
+                ? (collisionList.length ? "No collisions (model overlaps in the closed pose)"
+                                        : "No collisions")
+                : n.to!string ~ " collision(s)";
+            dlog("collision check of %s: %s", collisionFile, collisionMessage);
+        }
+        catch (Exception e)
+        {
+            collisionMessage = "Collision check failed (exit " ~ status.to!string
+                ~ ")";
+            dlog("collision check output: %s", raw);
+        }
+    }
+
     FeatureEdge[] soloFeatures;   // feature quotes of a single-element view
     FeatureEdge[] hoverFeatures;  // feature quotes of the hovered piece
 
@@ -2219,12 +2340,51 @@ void guiMain(string[] args)
         immutable spec = environment.get("DCAD_DEBUG_OPEN", "");
         if (spec.length) scriptedOpens = spec.split(",");
     }
+    // --open: files opened in order once the previous one has finished running.
+    string[] cliOpens = cli.open.dup;
+    double nextCliOpen = glfwGetTime() + 0.5;
     double nextScriptedOpen = glfwGetTime() + 8.0;
+    // --screenshot / --exit-after: scripted capture of the finished window.
+    immutable programStart = glfwGetTime();
+    double idleSince = -1;
+    bool collisionStarted;
+    int framesSinceIdle;
 
     // --- Main loop --------------------------------------------------------
     while (glfwWindowShouldClose(window) == 0)
     {
         pollRunResult();
+        pollCollisionCheck();
+        if (cli.exitAfter > 0 && glfwGetTime() - programStart > cli.exitAfter)
+            glfwSetWindowShouldClose(window, 1);
+        if (cliOpens.length && glfwGetTime() >= nextCliOpen && !jobs.busy)
+        {
+            immutable key = cliOpens[0];
+            cliOpens = cliOpens[1 .. $];
+            nextCliOpen = glfwGetTime() + 0.5;
+            dlog("cli open: %s", key);
+            try openProjectFile(key, buildPath(projectRoot, key));
+            catch (Exception e)
+                stderr.writeln("cannot open ", key, ": ", e.msg);
+        }
+        if (cli.collisions && !collisionStarted && cliOpens.length == 0
+            && !jobs.busy && hasAnimation && glfwGetTime() >= nextCliOpen)
+        {
+            collisionStarted = true;
+            startCollisionCheck();
+        }
+        if (cli.collisions && collisionStarted && !collisionRunning
+            && collisionSel < 0 && collisionList.length)
+        {
+            foreach (i, c; collisionList)
+                if (!c.atRest)
+                {
+                    collisionSel = cast(int) i;
+                    animTime = c.t * cycleSeconds();
+                    animPlaying = false;
+                    break;
+                }
+        }
         if (scriptedOpens.length && glfwGetTime() >= nextScriptedOpen)
         {
             immutable key = scriptedOpens[0];
@@ -3319,6 +3479,43 @@ void guiMain(string[] args)
                 if (dcad_gui_input_int("Steps", &animSteps, 1) != 0 &&
                     animSteps < 1)
                     animSteps = 1;
+                dcad_gui_same_line();
+                if (dcad_gui_button(collisionRunning ? "Checking...##coll"
+                                                      : "Check collisions##coll") != 0)
+                    startCollisionCheck();
+                dcad_gui_set_item_tooltip(
+                    "Run the collision calculator on this motion (the saved file)");
+
+                // Result list: click a pair to jump to the moment it starts.
+                if (collisionShow && collisionFile == currentFile
+                    && collisionMessage.length)
+                {
+                    dcad_gui_text_colored(collisionMessage.toStringz,
+                        collisionList.length ? 0.75f : 0.30f,
+                        collisionList.length ? 0.15f : 0.55f,
+                        collisionList.length ? 0.15f : 0.30f, 1);
+                    if (collisionList.length)
+                    {
+                        dcad_gui_begin_child("##collisions", 0,
+                            px(22.0f * (collisionList.length < 5 ? collisionList.length : 5) + 8),
+                            childFlagsBorders);
+                        foreach (i, c; collisionList)
+                        {
+                            auto label = format("%s%s  x  %s   from %d%% to %d%%   %.0f mm3##coll%d",
+                                c.atRest ? "[closed pose] " : "", c.aName, c.bName,
+                                cast(int)(c.t * 100 + 0.5), cast(int)(c.endT * 100 + 0.5),
+                                c.volume, cast(int) i);
+                            if (dcad_gui_selectable(label.toStringz,
+                                    collisionSel == cast(int) i ? 1 : 0) != 0)
+                            {
+                                collisionSel = cast(int) i;
+                                animTime = c.t * cycleSeconds();
+                                animPlaying = false;
+                            }
+                        }
+                        dcad_gui_end_child();
+                    }
+                }
 
                 // Timeline: a bar that fills the full pane width. Its fill
                 // grows with time (no moving cursor); click/drag to scrub.
@@ -3431,7 +3628,19 @@ void guiMain(string[] args)
                      host.animPartSource(viewport.pickedPartIndex()));
             hoveredPart = viewport.pickedPartIndex();
             hoverDimPart = hoveredPart;
-            viewport.setHighlightPart(hoveredPart);
+            if (hoveredPart < 0 && collisionShow && collisionSel >= 0
+                && collisionSel < cast(int) collisionList.length
+                && collisionFile == currentFile)
+            {
+                // The pair picked in the collision list is lit up.
+                viewport.setHighlightPart(collisionList[collisionSel].a);
+                viewport.setHighlightPart2(collisionList[collisionSel].b);
+            }
+            else
+            {
+                viewport.setHighlightPart(hoveredPart);
+                viewport.setHighlightPart2(-1);
+            }
             dcad_gui_image(viewport.textureID(), imgW, imgH);
 
             // Axis names stay in screen space so they remain readable while
@@ -3699,6 +3908,43 @@ void guiMain(string[] args)
         }
 
         dcad_gui_render();
+        if (cli.screenshot.length)
+        {
+            // Capture once the opens are done and nothing has been running
+            // for `screenshotDelay` seconds, then leave.
+            immutable idle = cliOpens.length == 0 && !jobs.busy && !agent.busy
+                && !collisionRunning && (!cli.collisions || collisionStarted)
+                && glfwGetTime() >= nextCliOpen;
+            if (!idle) { idleSince = -1; framesSinceIdle = 0; }
+            else
+            {
+                if (idleSince < 0) idleSince = glfwGetTime();
+                ++framesSinceIdle;
+            }
+            if (idle && framesSinceIdle > 5
+                && glfwGetTime() - idleSince >= cli.screenshotDelay)
+            {
+                int fw, fh;
+                glfwGetFramebufferSize(window, &fw, &fh);
+                auto pixels = new ubyte[cast(size_t) fw * fh * 4];
+                glReadBuffer(GL_BACK);
+                glReadPixels(0, 0, fw, fh, GL_RGBA, GL_UNSIGNED_BYTE, pixels.ptr);
+                // OpenGL rows start at the bottom; PNG rows start at the top.
+                auto flipped = new ubyte[pixels.length];
+                foreach (y; 0 .. fh)
+                    flipped[cast(size_t)(fh - 1 - y) * fw * 4 ..
+                            cast(size_t)(fh - y) * fw * 4] =
+                        pixels[cast(size_t) y * fw * 4 .. cast(size_t)(y + 1) * fw * 4];
+                try
+                {
+                    writePng(cli.screenshot, flipped, fw, fh);
+                    writeln("screenshot saved: ", cli.screenshot, " (", fw, "x", fh, ")");
+                }
+                catch (Exception e)
+                    stderr.writeln("screenshot failed: ", e.msg);
+                glfwSetWindowShouldClose(window, 1);
+            }
+        }
         glfwSwapBuffers(window);
     }
 }

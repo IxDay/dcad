@@ -226,6 +226,11 @@ string agentToolSentence(string tool, string argument, string status)
             verb = running ? "Searching for"
                  : failed ? "Could not search for" : "Searched for";
             break;
+        case "check_motion":
+            verb = running ? "Checking collisions in"
+                 : failed ? "Collisions found in" : "No collisions in";
+            if (!object.length) object = "the motion";
+            break;
         case "lsp_diagnostics":
         case "lsp_definition":
         case "lsp_references":

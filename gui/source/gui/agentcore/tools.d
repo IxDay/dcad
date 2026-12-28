@@ -618,6 +618,63 @@ private final class AgentLspTool : AgentTool
     }
 }
 
+/// Runs the collision calculator on a motion file, in a separate dcad process
+/// (`dcad-gui --check-motion`), so the GUI's loaded plugin is not touched and a
+/// failure in OCCT cannot take the editor down.
+private final class AgentMotionTool : AgentTool
+{
+    string name() { return "check_motion"; }
+    string description()
+    {
+        return "Check a take-apart motion for collisions. Runs the file "
+            ~ "(motion.d of an element, default the root motion.d) and reports "
+            ~ "every pair of parts that overlap at any point of the motion: "
+            ~ "when it starts, how far each part had travelled, the overlap "
+            ~ "size and which axis shifts would clear it. Run it after every "
+            ~ "change to a motion and fix everything it reports.";
+    }
+    JSONValue inputSchema() { return simpleSchema("file", "Project-relative motion file, e.g. floor/motion.d (default motion.d)"); }
+
+    JSONValue execute(JSONValue input, string projectRoot, bool delegate() cancelled,
+                      AgentChangeRecorder recorder = null,
+                      scope void delegate(string) progress = null)
+    {
+        if (wasCancelled(cancelled)) return textResult("cancelled", true);
+        auto file = pathField(input);
+        if (!file.length) file = "motion.d";
+        try
+        {
+            resolveProjectPath(projectRoot, file);
+            import std.file : thisExePath;
+            ProcSpec spec;
+            spec.argv = [thisExePath(), "--check-motion", absolutePath(projectRoot), file];
+            spec.workDir = projectRoot;
+            spec.timeoutSeconds = 300;
+            spec.maxOutput = 128 * 1024;
+            spec.label = "check_motion " ~ file;
+            auto run = runBounded(spec, cancelled,
+                (string tail, double seconds) {
+                    if (progress !is null)
+                        progress("checking " ~ file ~ " ("
+                                 ~ (cast(int) seconds).to!string ~ " s)");
+                });
+            if (run.timedOut)
+                return textResult("check_motion did not finish in 300 s and was "
+                    ~ "stopped. The motion has too many parts or too much travel "
+                    ~ "to check at once: check a child element's motion.d.", true);
+            if (run.cancelled) return textResult("cancelled", true);
+            if (run.status < 0)
+                return textResult("check_motion crashed (signal " ~ (-run.status).to!string
+                    ~ "). Output so far:\n" ~ run.output, true);
+            // Exit 0: no collision. 1: collisions (the report lists them). 2:
+            // the file could not run (the report carries the compiler error).
+            return textResult(run.output.length ? run.output : "no output",
+                              run.status != 0);
+        }
+        catch (Exception e) return textResult(e.msg, true);
+    }
+}
+
 final class AgentToolRegistry
 {
     private AgentTool[string] tools;
@@ -631,6 +688,7 @@ final class AgentToolRegistry
         register(new AgentGrepTool);
         register(new AgentShellTool);
         register(new AgentSubagentTool(subagentRunner));
+        register(new AgentMotionTool);
         if (g_codeIntel !is null)
         {
             register(new AgentLspTool("lsp_diagnostics",

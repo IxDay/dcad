@@ -1,7 +1,9 @@
 /* Thin C++ shim for dcad. See dcad_shim.h for the rationale. */
 #include "dcad_shim.h"
 
+#include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
+#include <TopLoc_Location.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
@@ -323,6 +325,36 @@ extern "C" int dcad_guarded_glb_write(const void **shapes, const char **names,
         TColStd_IndexedDataMapOfStringString info;
         if (!writer.Perform(doc, info, Message_ProgressRange()))
             throw Standard_Failure("glTF export failed");
+    }) ? 0 : -1;
+}
+
+extern "C" int dcad_overlap(const void *a, const double *offA, const void *b,
+                            const double *offB, double *volume, double *box6)
+{
+    *volume = 0.0;
+    return guarded([&] {
+        gp_Trsf ta, tb;
+        ta.SetTranslation(gp_Vec(offA[0], offA[1], offA[2]));
+        tb.SetTranslation(gp_Vec(offB[0], offB[1], offB[2]));
+        // Moved() re-locates the shape without copying its geometry.
+        const TopoDS_Shape sa = shape_of(a).Moved(TopLoc_Location(ta));
+        const TopoDS_Shape sb = shape_of(b).Moved(TopLoc_Location(tb));
+        BRepAlgoAPI_Common mk(sa, sb);
+        if (!mk.IsDone())
+            throw Standard_Failure("boolean common failed");
+        const TopoDS_Shape &common = mk.Shape();
+        if (common.IsNull())
+            return;
+        GProp_GProps props;
+        BRepGProp::VolumeProperties(common, props);
+        double v = props.Mass();
+        *volume = v < 0 ? -v : v;
+        if (box6 != nullptr && *volume > 0.0) {
+            Bnd_Box box;
+            BRepBndLib::Add(common, box);
+            if (!box.IsVoid())
+                box.Get(box6[0], box6[1], box6[2], box6[3], box6[4], box6[5]);
+        }
     }) ? 0 : -1;
 }
 

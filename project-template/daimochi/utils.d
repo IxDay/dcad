@@ -162,25 +162,61 @@ Pose[] prefixedPoses(string element, Pose[] poses)
 }
 
 /// Frame-wise sum of several motions. Parts only one motion mentions keep
-/// their offset; a part in several gets the offsets added. Every motion must
-/// have the same number of frames (use `splitLoop`: always 5).
+/// their offset; a part in several gets the offsets added. Motions of different
+/// lengths are merged exactly: the result has a keyframe at every time any of
+/// them has one, and each motion is interpolated linearly in between.
 Pose[] combinePoses(Pose[][] motions...)
 {
+    // Keyframe times, as fractions of the whole loop.
+    double[] times;
+    foreach (motion; motions)
+        foreach (i; 0 .. motion.length)
+            times ~= motion.length > 1 ? cast(double) i / (motion.length - 1) : 0.0;
+    import std.algorithm : sort, uniq;
+    times.sort();
+    double[] unique;
+    foreach (t; times)
+        if (unique.length == 0 || t - unique[$ - 1] > 1e-9) unique ~= t;
+
     Pose[] result;
+    result.length = unique.length;
     foreach (motion; motions)
     {
-        if (result.length == 0)
-            result.length = motion.length;
-        assert(motion.length == result.length, "motions differ in frame count");
-        foreach (i, frame; motion)
+        if (motion.length == 0) continue;
+        foreach (k, t; unique)
+        {
+            auto frame = poseAt(motion, t);
             foreach (id, offset; frame)
             {
-                if (auto have = id in result[i])
-                    foreach (k; 0 .. 3) (*have)[k] += offset[k];
+                if (auto have = id in result[k])
+                    foreach (c; 0 .. 3) (*have)[c] += offset[c];
                 else
-                    result[i][id] = offset;
+                    result[k][id] = offset;
             }
+        }
     }
+    return result;
+}
+
+/// The motion's pose at time `t` (0..1 over the loop), interpolated linearly
+/// between its keyframes.
+Pose poseAt(Pose[] motion, double t)
+{
+    if (motion.length == 1) return motion[0];
+    immutable x = (t < 0 ? 0 : t > 1 ? 1 : t) * (motion.length - 1);
+    size_t i0 = cast(size_t) x;
+    if (i0 >= motion.length - 1) i0 = motion.length - 2;
+    immutable f = x - i0;
+    Pose result;
+    foreach (id, a; motion[i0])
+    {
+        immutable b = id in motion[i0 + 1] ? motion[i0 + 1][id] : a;
+        result[id] = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f,
+                      a[2] + (b[2] - a[2]) * f];
+    }
+    foreach (id, b; motion[i0 + 1])
+        if (id !in result)
+            result[id] = [b[0] * f, b[1] * f, b[2] * f];
     return result;
 }
 
@@ -188,6 +224,24 @@ Pose[] combinePoses(Pose[][] motions...)
 Pose[] splitLoop(Pose closed, Pose exploded)
 {
     return [closed, closed, exploded, exploded, closed];
+}
+
+/// Take-apart in turns: the parts of `stages[0]` leave first, then those of
+/// `stages[1]`, and so on (each stage lists the offsets of ALL parts at that
+/// point, so a part that moved earlier keeps its offset). Closed, hold, every
+/// stage, hold, then back the same way. With one stage this is `splitLoop`.
+/// Use it when parts would hit each other moving together: a part that has to
+/// come out of a mortise first moves straight out in one stage and sideways in
+/// the next. Every move between two keyframes is a straight translation.
+Pose[] stagedLoop(Pose closed, Pose[] stages...)
+{
+    Pose[] frames = [closed, closed];
+    frames ~= stages;
+    frames ~= stages[$ - 1];
+    foreach_reverse (stage; stages[0 .. $ - 1])
+        frames ~= stage;
+    frames ~= closed;
+    return frames;
 }
 
 /// Every listed part moved by the same offset in the exploded frames: how a

@@ -342,6 +342,12 @@ extern(C) export const(char)* dcad_anim_part_material(int i)
     return g_animMaterials[i];
 }
 
+/// Number of keyframes of the loaded motion (0 when there is none).
+extern(C) export int dcad_anim_pose_frames()
+{
+    return cast(int) g_poseFrames;
+}
+
 extern(C) export void dcad_anim_pose(double t, double* offsets)
 {
     if (g_poseData is null || g_poseFrames == 0 || g_poseParts == 0) return;
@@ -420,7 +426,7 @@ private enum moduleDecl = ctRegex!`(?m)^\s*module\s+[\w.]+\s*;`;
 
 // Bump this whenever the generated wrapper ABI or compile flags change. It is
 // part of the key for plugins precompiled at release-build time.
-private enum string pluginCacheVersion = "dcad-plugin-key-v9";
+private enum string pluginCacheVersion = "dcad-plugin-key-v10";
 
 private void hashByte(ref ulong hash, ubyte b)
 {
@@ -905,7 +911,7 @@ public:
                     ~ "_dcad_anim_part_shape\n_dcad_anim_part_name\n"
                     ~ "_dcad_anim_part_id\n_dcad_anim_part_material\n"
                     ~ "_dcad_anim_part_source\n"
-                    ~ "_dcad_anim_pose\n_dcad_anim_free\n");
+                    ~ "_dcad_anim_pose\n_dcad_anim_pose_frames\n_dcad_anim_free\n");
             cmd ~= ["-L-exported_symbols_list", "-L" ~ exportsFile];
         }
         // LDC's object cache skips recompiling modules whose source did not
@@ -1044,6 +1050,15 @@ public:
         if (fn is null) return null;
         auto p = fn(i);
         return p is null ? null : fromStringz(p).idup;
+    }
+
+    /// Keyframes in the motion (0 without one).
+    int animPoseFrames()
+    {
+        if (!lib.loaded || isBusy) return 0;
+        alias Fn = extern(C) int function();
+        auto fn = cast(Fn) lib.symbol("dcad_anim_pose_frames");
+        return fn is null ? 0 : fn();
     }
 
     /// 3 doubles (dx,dy,dz) per part at normalised time t.
