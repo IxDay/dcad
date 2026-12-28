@@ -1583,6 +1583,72 @@ int main(string[] args)
         }
     }
 
+    {
+        // The shell tool's process runner must never hang: a stopped program
+        // (what a debugger leaves behind), a reader of stdin, and a background
+        // job that keeps the output pipe open.
+        import gui.proc : ProcSpec, runBounded;
+        import std.datetime.stopwatch : StopWatch, AutoStart;
+        ProcSpec spec;
+        spec.workDir = ".";
+
+        spec.shell = "sleep 30";
+        spec.timeoutSeconds = 1;
+        auto sw = StopWatch(AutoStart.yes);
+        auto r = runBounded(spec);
+        if (!r.timedOut || sw.peek.total!"seconds" > 5)
+        {
+            stderr.writeln("runBounded did not stop a command that hangs");
+            return 1;
+        }
+
+        spec.shell = "sh -c 'kill -STOP $$' ; echo unreachable";
+        sw.reset();
+        r = runBounded(spec);
+        if (!r.timedOut)
+        {
+            stderr.writeln("runBounded did not stop a stopped program");
+            return 1;
+        }
+
+        spec.shell = "cat; echo done";          // stdin is closed: cat returns
+        spec.timeoutSeconds = 10;
+        r = runBounded(spec);
+        if (r.timedOut || r.status != 0 || r.output.strip != "done")
+        {
+            stderr.writeln("runBounded left stdin open: ", r);
+            return 1;
+        }
+
+        spec.shell = "(sleep 20 &) ; echo started";   // pipe inherited by a job
+        sw.reset();
+        r = runBounded(spec);
+        if (r.timedOut || !r.pipeHeld || r.output.strip != "started"
+            || sw.peek.total!"seconds" > 8)
+        {
+            stderr.writeln("runBounded blocked on a background job: ", r);
+            return 1;
+        }
+        // The job outlives us unless killed; tidy up.
+        import std.process : executeShell;
+        executeShell("pkill -f 'sleep 20' || true");
+
+        bool stop;
+        spec.shell = "sleep 30";
+        spec.timeoutSeconds = 60;
+        sw.reset();
+        auto canceller = new Thread({
+            Thread.sleep(dur!"msecs"(700)); stop = true; });
+        canceller.start();
+        r = runBounded(spec, () => stop);
+        canceller.join();
+        if (!r.cancelled || sw.peek.total!"seconds" > 5)
+        {
+            stderr.writeln("runBounded ignored cancellation");
+            return 1;
+        }
+    }
+
     auto lspChannel = new LspMemoryChannel();
     auto lspBridge = new DLspBridge(lspChannel);
     if (!lspBridge.start(workDir))

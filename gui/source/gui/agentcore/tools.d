@@ -14,6 +14,7 @@ import std.process : Config, pipeShell, Redirect, wait;
 import std.regex : matchFirst, regex;
 import std.string : indexOf, join, splitLines, strip;
 import gui.agentcore.events : AgentEvent;
+import gui.proc : ProcSpec, runBounded;
 import gui.agentcore.patches : AgentChangeRecorder;
 import gui.agentcore.permissions : agentWildcardMatch;
 import gui.agentcore.schema : agentField, agentStringField, agentUnsignedField;
@@ -378,52 +379,94 @@ private string recentLines(string text, size_t limit = 12)
     return result;
 }
 
+private enum double defaultShellTimeout = 120;
+private enum double maxShellTimeout = 1800;
+
+/// Run a shell command that can never hang the agent: stdin closed, a timeout,
+/// cancellation (Esc), and the whole process tree killed when it gives up.
 private AgentShellResult runShell(string command, string projectRoot,
+                                  double timeoutSeconds,
+                                  bool delegate() cancelled,
                                   scope void delegate(string) progress)
 {
     // Scratch output (temporary files, Python bytecode, intermediate data)
     // goes to `.dcad/work` so the project root only holds real sources.
-    string[string] env;
+    ProcSpec spec;
     try
     {
         immutable work = buildPath(projectRoot, ".dcad", "work");
         mkdirRecurse(work);
-        env["DCAD_WORK"] = work;
-        env["TMPDIR"] = work;
-        env["PYTHONPYCACHEPREFIX"] = buildPath(work, "pycache");
-        env["PYTHONDONTWRITEBYTECODE"] = "1";
+        spec.env["DCAD_WORK"] = work;
+        spec.env["TMPDIR"] = work;
+        spec.env["PYTHONPYCACHEPREFIX"] = buildPath(work, "pycache");
+        spec.env["PYTHONDONTWRITEBYTECODE"] = "1";
     }
     catch (Exception) {}
-    auto pipes = pipeShell(command, Redirect.stdout | Redirect.stderrToStdout,
-                           env, Config.none, projectRoot);
-    ubyte[] stored;
-    string tail;
-    foreach (ubyte[] chunk; pipes.stdout.byChunk(4096))
-    {
-        if (stored.length < maxShellOutput)
-        {
-            immutable room = maxShellOutput - stored.length;
-            stored ~= chunk[0 .. min(chunk.length, room)];
-        }
-        if (progress !is null)
-        {
-            auto text = sanitizeOutput(chunk);
-            if (text.length)
-            {
-                tail = recentLines(tail ~ "\n" ~ text);
-                progress(tail);
-            }
-        }
-    }
-    immutable status = wait(pipes.pid);
-    return AgentShellResult(sanitizeOutput(stored), status);
+    spec.shell = command;
+    spec.workDir = projectRoot;
+    spec.timeoutSeconds = timeoutSeconds;
+    spec.maxOutput = maxShellOutput;
+    spec.label = command.length > 160 ? command[0 .. 160] ~ "..." : command;
+
+    auto run = runBounded(spec, cancelled,
+        (string tail, double seconds) {
+            if (progress is null) return;
+            progress(tail.length
+                ? tail ~ "\n[running for " ~ (cast(int) seconds).to!string ~ " s]"
+                : "[running for " ~ (cast(int) seconds).to!string ~ " s]");
+        });
+
+    string output = sanitizeOutput(cast(const(ubyte)[]) run.output);
+    if (run.truncated)
+        output ~= "\n[output truncated]";
+    if (run.pipeHeld)
+        output ~= "\n[a background process started by this command is still "
+                ~ "running and holds its output; it was left alone]";
+    if (run.timedOut)
+        output ~= "\n[dcad stopped this command after "
+                ~ (cast(int) timeoutSeconds).to!string ~ " s and killed it and "
+                ~ "everything it started. It was still running: waiting for "
+                ~ "input, stuck in a debugger, or just slow. Commands run with "
+                ~ "stdin closed. Do not start interactive programs or "
+                ~ "debuggers; for a long job pass a larger `timeout` (max "
+                ~ (cast(int) maxShellTimeout).to!string ~ ") or run it in the "
+                ~ "background (cmd > $DCAD_WORK/log 2>&1 &) and read the log.]";
+    if (run.cancelled)
+        output ~= "\n[cancelled by the user]";
+    immutable status = run.timedOut ? -9999 : run.status;
+    return AgentShellResult(output, status);
+}
+
+private JSONValue shellSchema()
+{
+    JSONValue[string] command;
+    command["type"] = JSONValue("string");
+    command["description"] = JSONValue("Command line");
+    JSONValue[string] timeout;
+    timeout["type"] = JSONValue("integer");
+    timeout["description"] = JSONValue(
+        "Seconds before the command is killed (default 120, max 1800)");
+    JSONValue[string] properties;
+    properties["command"] = JSONValue(command);
+    properties["timeout"] = JSONValue(timeout);
+    JSONValue[string] schema;
+    schema["type"] = JSONValue("object");
+    schema["properties"] = JSONValue(properties);
+    schema["required"] = JSONValue([JSONValue("command")]);
+    return JSONValue(schema);
 }
 
 private final class AgentShellTool : AgentTool
 {
     string name() { return "shell"; }
-    string description() { return "Run a shell command in the project root"; }
-    JSONValue inputSchema() { return simpleSchema("command", "Command line"); }
+    string description()
+    {
+        return "Run a shell command in the project root. It runs with stdin "
+            ~ "closed and is killed (with everything it started) after "
+            ~ "`timeout` seconds, default 120, so never start interactive "
+            ~ "programs or debuggers without a batch mode.";
+    }
+    JSONValue inputSchema() { return shellSchema(); }
 
     JSONValue execute(JSONValue input, string projectRoot, bool delegate() cancelled,
                       AgentChangeRecorder recorder = null,
@@ -432,10 +475,21 @@ private final class AgentShellTool : AgentTool
         if (wasCancelled(cancelled)) return textResult("cancelled", true);
         auto command = agentStringField(input, "command");
         if (!command.length) return textResult("missing command", true);
+        double timeout = defaultShellTimeout;
+        {
+            import std.process : environment;
+            immutable fromEnv = environment.get("DCAD_SHELL_TIMEOUT", "");
+            if (fromEnv.length)
+                try timeout = fromEnv.to!double; catch (Exception) {}
+        }
+        immutable asked = cast(long) agentUnsignedField(input, "timeout");
+        if (asked > 0) timeout = asked;
+        if (timeout > maxShellTimeout) timeout = maxShellTimeout;
         try
         {
             if (recorder !is null) recorder.captureAll();
-            auto result = runShell(command, projectRoot, progress);
+            auto result = runShell(command, projectRoot, timeout, cancelled,
+                                   progress);
             if (recorder !is null) recorder.captureMissing();
             auto text = result.output.length ? result.output : "exit " ~ result.status.to!string;
             return textResult(text, result.status != 0);

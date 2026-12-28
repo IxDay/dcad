@@ -926,14 +926,38 @@ public:
 
         import std.process : ProcessException;
 
-        typeof(execute(cmd)) compiled;
+        // The compiler must not be able to hang the worker for ever (a stuck
+        // cache lock, a linker waiting on a network volume): bounded run.
+        import gui.proc : ProcSpec, runBounded;
+        import std.array : join;
+        import std.conv : to;
+        ProcSpec ps;
+        ps.argv = cmd;
+        ps.env = childEnv;
+        ps.baseConfig = childConfig;
+        ps.maxOutput = 1024 * 1024;
+        ps.label = "ldc2 " ~ baseName(srcPath);
+        ps.timeoutSeconds = 600;
+        {
+            immutable t = environment.get("DCAD_COMPILE_TIMEOUT", "");
+            if (t.length)
+                try ps.timeoutSeconds = t.to!double; catch (Exception) {}
+        }
+        typeof(runBounded(ps)) compiled;
         try
-            compiled = execute(cmd, childEnv, childConfig);
+            compiled = runBounded(ps);
         catch (ProcessException e)
             return PreparedPlugin(null, false, "cannot start ldc2: " ~ e.msg);
         catch (Exception e)
             return PreparedPlugin(null, false,
                                   "script compiler failed: " ~ e.msg);
+        if (compiled.timedOut)
+            return PreparedPlugin(null, false,
+                "ldc2 did not finish within "
+                ~ (cast(int) ps.timeoutSeconds).to!string
+                ~ " s and was stopped. Run it by hand to see what it waits "
+                ~ "for:\n  " ~ cmd.join(" ") ~ "\n(set DCAD_COMPILE_TIMEOUT to "
+                ~ "allow longer)\n" ~ compiled.output);
         if (compiled.status != 0)
         {
             string msg = compiled.output.length ? compiled.output : "ldc2 failed";

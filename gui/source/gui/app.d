@@ -2856,8 +2856,9 @@ void guiMain(string[] args)
                                 ? format("  + %d more lines (click to expand)##agent-step-fold-%d",
                                          hidden, key)
                                 : format("  - collapse##agent-step-fold-%d", key);
-                            if (dcad_gui_selectable(toggle.toStringz, 0) != 0 &&
-                                dcad_gui_mouse_clicked(mouseLeft) != 0)
+                            // A Selectable reports the click on mouse release, so
+                            // testing "pressed this frame" as well never fired.
+                            if (dcad_gui_selectable(toggle.toStringz, 0) != 0)
                             {
                                 if (hidden > 0) agentExpandedMsgs[key] = true;
                                 else agentExpandedMsgs.remove(key);
@@ -3033,8 +3034,9 @@ void guiMain(string[] args)
                                 ? format("  + %d more lines (click to expand)##fold-%d",
                                          hiddenLines, cast(int) index)
                                 : format("  - collapse##fold-%d", cast(int) index);
-                            if (dcad_gui_selectable(toggle.toStringz, 0) != 0 &&
-                                dcad_gui_mouse_clicked(mouseLeft) != 0)
+                            // A Selectable reports the click on mouse release, so
+                            // testing "pressed this frame" as well never fired.
+                            if (dcad_gui_selectable(toggle.toStringz, 0) != 0)
                             {
                                 if (folded) agentExpandedMsgs[index] = true;
                                 else agentExpandedMsgs.remove(index);
