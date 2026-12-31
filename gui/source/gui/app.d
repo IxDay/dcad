@@ -56,9 +56,11 @@ import dcad.occt.topology : dcad_bbox;
 import gui.export_glb : exportGlb, chooseSaveGlb, chooseSaveFile, GlbOptions;
 import gui.export_svg : exportSvg;
 import gui.agentcore.tools : setAgentCodeIntel;
-import gui.cli : CliOptions, extractGlobalOptions;
+import gui.cli : CliOptions, extractGlobalOptions, helpText, wantsHelp;
 import gui.proc : ProcSpec, runBounded;
+import gui.joint_import : handleJointArgs;
 import gui.motion_check : handleMotionCheckArg;
+import gui.motion_plan : handlePlanArg;
 import gui.png : writePng;
 import gui.lsp.agent_tools : LspCodeIntel;
 import gui.lsp.bridge : DLspBridge, LspSnapshot;
@@ -517,6 +519,13 @@ void guiMain(string[] args)
     // All runtime files live beside the released binary. In a source checkout
     // the repository root is found instead, so `dub run :gui` keeps working.
     // The crash handler's helper: print a saved report, demangled, and exit.
+    if (wantsHelp(args))
+    {
+        import std.stdio : stdout;
+        stdout.write(helpText());
+        stdout.flush();
+        return;
+    }
     if (handleCrashReportArg(args)) return;
     // Global options (-C/--project, --open, --screenshot, --exit-after) work in
     // every mode; the rest of the parsing sees the usual positional form.
@@ -526,7 +535,9 @@ void guiMain(string[] args)
         // Headless collision check (agent tool, Collisions button). Handled
         // before initDebug so it never prints or consumes a crash report.
         int checkCode;
-        if (handleMotionCheckArg(args, checkCode, cli.project))
+        if (handleMotionCheckArg(args, checkCode, cli.project)
+            || handleJointArgs(args, checkCode)
+            || handlePlanArg(args, checkCode, cli.project))
         {
             import core.stdc.stdlib : exit;
             exit(checkCode);

@@ -2,6 +2,11 @@
 #include "dcad_shim.h"
 
 #include <BRepAlgoAPI_Common.hxx>
+#include <BRepBuilderAPI_MakePolygon.hxx>
+#include <BRepBuilderAPI_MakeSolid.hxx>
+#include <BRepBuilderAPI_Sewing.hxx>
+#include <TopoDS_Shell.hxx>
+#include <TopoDS_Solid.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <TopLoc_Location.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
@@ -325,6 +330,48 @@ extern "C" int dcad_guarded_glb_write(const void **shapes, const char **names,
         TColStd_IndexedDataMapOfStringString info;
         if (!writer.Perform(doc, info, Message_ProgressRange()))
             throw Standard_Failure("glTF export failed");
+    }) ? 0 : -1;
+}
+
+extern "C" int dcad_guarded_polyhedron(const double *pts, const int *counts,
+                                       int nFaces, void **out)
+{
+    return guarded([&] {
+        BRepBuilderAPI_Sewing sewing(1e-3);
+        const double *p = pts;
+        for (int f = 0; f < nFaces; ++f) {
+            if (counts[f] < 3)
+                throw Standard_Failure("a face needs at least 3 vertices");
+            BRepBuilderAPI_MakePolygon poly;
+            for (int k = 0; k < counts[f]; ++k, p += 3)
+                poly.Add(gp_Pnt(p[0], p[1], p[2]));
+            poly.Close();
+            if (!poly.IsDone())
+                throw Standard_Failure("face polygon failed");
+            BRepBuilderAPI_MakeFace face(poly.Wire(), Standard_True);
+            if (!face.IsDone())
+                throw Standard_Failure("face is not planar");
+            sewing.Add(face.Face());
+        }
+        sewing.Perform();
+        const TopoDS_Shape sewed = sewing.SewedShape();
+        TopExp_Explorer ex(sewed, TopAbs_SHELL);
+        if (!ex.More())
+            throw Standard_Failure("the faces do not form a shell");
+        TopoDS_Shell shell = TopoDS::Shell(ex.Current());
+        BRepBuilderAPI_MakeSolid maker(shell);
+        if (!maker.IsDone())
+            throw Standard_Failure("could not make a solid from the shell");
+        TopoDS_Solid solid = maker.Solid();
+        GProp_GProps props;
+        BRepGProp::VolumeProperties(solid, props);
+        if (props.Mass() < 0.0)
+            solid.Reverse();
+        GProp_GProps check;
+        BRepGProp::VolumeProperties(solid, check);
+        if (check.Mass() < 1e-6)
+            throw Standard_Failure("the faces enclose no volume (not closed?)");
+        *out = dcad_shape_clone(&solid);
     }) ? 0 : -1;
 }
 

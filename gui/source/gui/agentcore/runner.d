@@ -27,7 +27,9 @@ import gui.agentcore.schema : AgentFinishReason, agentBoolField, agentField,
 import gui.agentcore.sse : AgentSSEEvent, AgentSSEParser;
 import gui.agentcore.tools : AgentToolRegistry;
 import gui.agentcore.transport : AgentHTTPRequest, AgentHTTPResult, AgentTransport;
+import gui.agentcore.conversation : clipToolResult, compactConversation, contextStats;
 import core.thread : Thread;
+import std.file : thisExePath;
 import core.time : msecs;
 import std.conv : to;
 
@@ -98,8 +100,16 @@ private string agentBasePrompt(string projectRoot)
         ~ "piece in an assembly or share one file between different pieces. "
         ~ "Animations must not collide: after writing or changing any "
         ~ "motion run the check_motion tool on it and fix every collision it "
-        ~ "reports (move parts in separate translation stages, along the free "
-        ~ "axis it suggests) until it reports none. "
+        ~ "reports (or call plan_motion to have a collision-free order of moves "
+~ "found for you, then check it) until it reports none. To reproduce a "
+        ~ "joint of the github.com/IxDay/carpentry catalogue (the id is the "
+        ~ "name in the URL, e.g. hako-sen-tsugi), call the import_joint tool "
+        ~ "with the id and a new directory: it downloads the joint, builds "
+        ~ "the geometry and the reference staged motion, and writes a ready "
+        ~ "project to verify with check_motion; never rebuild such a joint "
+        ~ "by hand or scrape its web page. "
+        ~ "Keep tool output small (head, tail, "
+        ~ "grep): long outputs are clipped. "
         ~ "Shell commands run with stdin closed and are killed, with "
         ~ "everything they started, after 120 s (the `timeout` argument "
         ~ "raises it to 1800): never start interactive programs or "
@@ -116,6 +126,33 @@ private string agentBasePrompt(string projectRoot)
         ~ "\n  Workspace root folder: " ~ projectRoot
         ~ "\n  Platform: " ~ platformName()
         ~ "\n</env>";
+}
+
+/// Bytes of conversation (about four per token) allowed before old tool output
+/// is compacted. `DCAD_CONTEXT_BYTES` overrides it.
+private size_t contextBudgetBytes()
+{
+    import std.process : environment;
+    try
+    {
+        auto v = environment.get("DCAD_CONTEXT_BYTES");
+        if (v.length) return v.to!size_t;
+    }
+    catch (Exception) {}
+    return 220_000;
+}
+
+/// Compact `messages` (index 0 is the system prompt and stays whole) when it
+/// is over `budget`; `budget` 0 forces it. Only the last `keepLast` messages
+/// keep their bulk, so a long single task does not grow without bound.
+private void shrinkMessages(ref AgentChatMessage[] messages, size_t budget,
+                            size_t keepLast)
+{
+    if (messages.length < 2) return;
+    if (budget > 0 && contextStats(messages).bytes <= budget) return;
+    immutable before = contextStats(messages).bytes;
+    messages = messages[0 .. 1] ~ compactConversation(messages[1 .. $], keepLast);
+    dlog("context compacted: %d -> %d bytes", before, contextStats(messages).bytes);
 }
 
 /// A real task can easily exceed eight model/tool rounds (read a few files,
@@ -256,8 +293,10 @@ final class AgentSessionRunner
                 request.headers["x-org-id"] = credential.orgID;
             immutable model = credential.model.length
                 ? credential.model : bigPickleModel;
+            shrinkMessages(messages, contextBudgetBytes(), 12);
             request.body = makeChatRequest(model, messages,
                                            JSONValue(tools.toolSchemas)).toString();
+            int shrinks;
 
             auto parser = new AgentSSEParser();
             PendingToolCall[int] pendingCalls;
@@ -337,6 +376,25 @@ final class AgentSessionRunner
             {
                 result = transport.stream(request, &consumeChunk, &isCancelled);
                 if (isCancelled()) return interrupted(emit);
+                if (!result.ok && !sawData && shrinks < 3
+                    && (errorBody.canFind("context_length")
+                        || errorBody.canFind("maximum context length")))
+                {
+                    // The conversation outgrew the model: shrink it harder
+                    // each time and resend instead of failing the task.
+                    ++shrinks;
+                    shrinkMessages(messages, 0, shrinks == 1 ? 8 : shrinks == 2 ? 4 : 2);
+                    JSONValue[string] note = baseDataObject();
+                    note["message"] = JSONValue("The conversation was too long "
+                        ~ "for the model: compacting old tool output and retrying.");
+                    note["id"] = JSONValue(format("shrink-%d-%d", step, shrinks));
+                    emit(event("session.retry", JSONValue(note)));
+                    request.body = makeChatRequest(model, messages,
+                        JSONValue(tools.toolSchemas)).toString();
+                    parser = new AgentSSEParser();
+                    errorBody = null;
+                    continue;
+                }
                 if (result.ok || sawData || attempt == maxAttempts
                     || !isTransientFailure(result, errorBody))
                     break;
@@ -639,7 +697,7 @@ final class AgentSessionRunner
 
             // The assistant message carrying all tool calls was appended once
             // when the stream ended; only the tool results follow here.
-            messages ~= AgentChatMessage("tool", toolResultText(result), call.id);
+            messages ~= AgentChatMessage("tool", clipToolResult(toolResultText(result)), call.id);
         }
     }
 

@@ -190,7 +190,11 @@ parent's `motion.d`, and fix every reported collision before you finish:
 2. For a COLLISION, find a direction in the clearances list that is free for
    the part that moves more, usually the axis the part was inserted along (a
    tenon comes out along its tenon, a pin along its hole).
-3. Split the move into translations: move that part along the free axis first
+3. Or let the planner find the order: the `plan_motion` tool (or
+   `dcad-gui -C <project> --plan-motion <file> --out <file>`) tries routes for
+   each part (straight, lift first then slide, axes grouped) against the
+   calculator and writes a `stagedLoop` motion. Check it, then keep it.
+   By hand: split the move into translations: move that part along the free axis first
    (one stage), then sideways or away (next stage), with `stagedLoop`. Parts
    that block each other move in different stages; parts that do not can share
    a stage.

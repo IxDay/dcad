@@ -226,6 +226,11 @@ string agentToolSentence(string tool, string argument, string status)
             verb = running ? "Searching for"
                  : failed ? "Could not search for" : "Searched for";
             break;
+        case "plan_motion":
+            verb = running ? "Planning the take-apart of"
+                 : failed ? "No take-apart found for" : "Planned the take-apart of";
+            if (!object.length) object = "the motion";
+            break;
         case "check_motion":
             verb = running ? "Checking collisions in"
                  : failed ? "Collisions found in" : "No collisions in";

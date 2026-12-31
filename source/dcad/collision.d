@@ -52,6 +52,13 @@ struct CheckOptions
     int maxSteps = 240;         /// samples per segment and pair, at most
     long maxExact = 30_000;     /// exact checks in total, then stop
     double minStep = 0.5;       /// mm, smallest sampling step
+    /// mm: an overlap whose mean depth (volume / the largest face of its box)
+    /// is below this is surfaces touching within modelling tolerance, not a
+    /// collision. Imported meshes interpenetrate by hundredths of a mm.
+    double grazeDepth = 0.15;
+    /// Planning mode: stop at the first collision and skip the clearances.
+    bool stopAtFirst;
+    bool computeClearances = true;
 }
 
 struct Clearance
@@ -138,6 +145,15 @@ private bool overlaps(Box a, Box b, double tol)
     return true;
 }
 
+/// True when an overlap is only surfaces touching within tolerance.
+private bool graze(double volume, Box box, CheckOptions opt)
+{
+    if (volume <= 0) return true;
+    immutable dx = box[3] - box[0], dy = box[4] - box[1], dz = box[5] - box[2];
+    immutable face = max(dx * dy, max(dx * dz, dy * dz));
+    return face > 0 && volume / face < opt.grazeDepth;
+}
+
 private double thickness(Box b)
 {
     return max(0.5, min(b[3] - b[0], min(b[4] - b[1], b[5] - b[2])));
@@ -165,14 +181,15 @@ MotionCheck checkMotion(PartInfo[] parts, Vec3[][] frames,
     double[size_t] baseline;
     size_t key(size_t i, size_t j) { return i * n + j; }
 
-    bool budgetLeft() { return result.exactChecks < opt.maxExact; }
+    bool stop;
+    bool budgetLeft() { return !stop && result.exactChecks < opt.maxExact; }
 
     double exact(size_t i, Vec3 oi, size_t j, Vec3 oj, ref Box box)
     {
         ++result.exactChecks;
         immutable v = overlap(i, oi, j, oj, box);
         if (v < 0) { ++result.failedChecks; return 0; }
-        return v;
+        return graze(v, box, opt) ? 0 : v;
     }
 
     // ---- closed pose: overlaps the model already has --------------------
@@ -281,6 +298,7 @@ MotionCheck checkMotion(PartInfo[] parts, Vec3[][] frames,
                         c.travelA = length(c.motionA) * hitF;
                         c.travelB = length(c.motionB) * hitF;
                         found[k] = c;
+                        if (opt.stopAtFirst) stop = true;
                     }
                     else
                     {
@@ -296,7 +314,8 @@ MotionCheck checkMotion(PartInfo[] parts, Vec3[][] frames,
     // ---- ways out of each collision ---------------------------------------
     foreach (ref c; found)
     {
-        if (c.atRest || !budgetLeft()) continue;
+        if (c.atRest || !opt.computeClearances || result.exactChecks >= opt.maxExact)
+            continue;
         c.clearances = clearances(parts, frames, c, overlap, opt, result);
     }
 
@@ -332,32 +351,54 @@ private Clearance[] clearances(PartInfo[] parts, Vec3[][] frames,
         {
             Clearance cl;
             cl.direction = (sign > 0 ? "+" : "-") ~ axisNames[axis];
-            for (double d = 1.0; d <= limit; d += 1.0)
+            immutable march = max(1.0, limit / 120.0);
+            double lastBlocked = 0;
+            int spent;
+            for (double d = march; d <= limit && spent < 300; d += march)
             {
                 if (result.exactChecks >= opt.maxExact) break;
                 Vec3 dir = [0, 0, 0];
                 dir[axis] = sign * d;
                 immutable moved = add(oMover, dir);
-                if (!overlaps(shifted(parts[mover].box, moved),
-                              shifted(parts[other].box, oOther), opt.boxTolerance))
+                bool clear = !overlaps(shifted(parts[mover].box, moved),
+                                       shifted(parts[other].box, oOther),
+                                       opt.boxTolerance);
+                if (!clear)
                 {
-                    cl.distance = d;
+                    Box cb;
+                    ++result.exactChecks;
+                    ++spent;
+                    double v = movesA
+                        ? overlap(mover, moved, other, oOther, cb)
+                        : overlap(other, oOther, mover, moved, cb);
+                    if (v < 0) { ++result.failedChecks; v = 0; }
+                    clear = v <= opt.minVolume || graze(v, cb, opt);
+                }
+                if (clear)
+                {
+                    // Refine between the last blocked and this distance.
+                    double lo = lastBlocked, hi = d;
+                    foreach (_; 0 .. 5)
+                    {
+                        if (hi - lo < 0.5) break;
+                        immutable mid = (lo + hi) / 2;
+                        Vec3 md = [0, 0, 0];
+                        md[axis] = sign * mid;
+                        immutable mm = add(oMover, md);
+                        Box mb;
+                        ++result.exactChecks;
+                        double mv = movesA
+                            ? overlap(mover, mm, other, oOther, mb)
+                            : overlap(other, oOther, mover, mm, mb);
+                        if (mv < 0) { ++result.failedChecks; mv = 0; }
+                        if (mv <= opt.minVolume || graze(mv, mb, opt)) hi = mid;
+                        else lo = mid;
+                    }
+                    cl.distance = hi;
                     cl.found = true;
                     break;
                 }
-                Box cb;
-                ++result.exactChecks;
-                // Only the part that moved is shifted; the same call as above.
-                double v = movesA
-                    ? overlap(mover, moved, other, oOther, cb)
-                    : overlap(other, oOther, mover, moved, cb);
-                if (v < 0) { ++result.failedChecks; v = 0; }
-                if (v <= opt.minVolume)
-                {
-                    cl.distance = d;
-                    cl.found = true;
-                    break;
-                }
+                lastBlocked = d;
             }
             outs ~= cl;
         }

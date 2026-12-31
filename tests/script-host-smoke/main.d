@@ -1682,6 +1682,34 @@ int main(string[] args)
         }
     }
 
+    {
+        // Reference-animation decomposition: part a slides, then b rises.
+        import gui.joint_import : GlbMotion, Track, decompose;
+        import std.math : abs;
+        GlbMotion m;
+        Track ta, tb;
+        ta.name = "a";
+        tb.name = "b";
+        foreach (i; 0 .. 41)
+        {
+            immutable t = i * 0.05;
+            ta.times ~= t;
+            tb.times ~= t;
+            immutable fa = t < 0.2 ? 0.0 : t > 1.0 ? 1.0 : (t - 0.2) / 0.8;
+            immutable fb = t < 1.2 ? 0.0 : t > 2.0 ? 1.0 : (t - 1.2) / 0.8;
+            ta.values ~= [0.1 * fa, 0.0, 0.0];
+            tb.values ~= [0.0, 0.05 * fb, 0.0];
+        }
+        m.tracks = [ta, tb];
+        auto d = decompose(m);
+        if (d.stages.length != 2 || abs(d.stages[0].offsets["a"][0] - 100.0) > 0.2
+            || abs(d.stages[1].offsets["b"][2] - 50.0) > 0.2)
+        {
+            stderr.writeln("animation decomposition failed: ", d.stages.length);
+            return 1;
+        }
+    }
+
     auto lspChannel = new LspMemoryChannel();
     auto lspBridge = new DLspBridge(lspChannel);
     if (!lspBridge.start(workDir))

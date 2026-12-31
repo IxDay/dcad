@@ -59,6 +59,13 @@ int dcad_guarded_transform(const void *shape, int mirrorMode, double rotZDeg,
 /* A TopoDS_Compound holding the given shapes, with no boolean operation. */
 int dcad_make_compound(const void **shapes, int n, void **out);
 
+/* A solid from planar polygon faces (a polyhedron). `pts` holds the vertices of
+ * all faces one after the other (3 doubles each, millimetres), `counts[f]` is
+ * the vertex count of face f. The faces are sewn into a closed shell and made
+ * a solid with outward orientation. Fails (-1) when the faces do not close. */
+int dcad_guarded_polyhedron(const double *pts, const int *counts, int nFaces,
+                            void **out);
+
 /* Interference: volume of the common part of `a` translated by `offA` and `b`
  * translated by `offB` (3 doubles each), and the bounding box of that common
  * part in six doubles (xmin ymin zmin xmax ymax zmax; may be NULL). Touching

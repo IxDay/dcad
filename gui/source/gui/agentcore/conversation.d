@@ -172,15 +172,31 @@ private string clip(string text, size_t limit, string mark)
     return text[0 .. cut] ~ mark;
 }
 
+/// Clip one tool result to `limit` bytes keeping its head and its tail (the
+/// end of a log is usually the part that matters).
+string clipToolResult(string text, size_t limit = 16_000)
+{
+    if (text.length <= limit) return text;
+    size_t head = limit * 2 / 3, tail = limit - head;
+    while (head > 0 && (text[head] & 0xC0) == 0x80) --head;
+    size_t from = text.length - tail;
+    while (from < text.length && (text[from] & 0xC0) == 0x80) ++from;
+    import std.format : format;
+    return text[0 .. head] ~ format("\n[... %d bytes omitted; rerun with a "
+        ~ "narrower command or read a file range ...]\n", from - head) ~ text[from .. $];
+}
+
 /**
- * Shrink a conversation without a model call. Everything before the latest
+ * Shrink a conversation without a model call. With `keepLast`, only that many
+ * trailing messages keep their bulk, even inside the latest turn. Everything before the latest
  * user prompt keeps its shape (so tool calls still pair with their results)
  * but loses the bulk: reasoning is dropped everywhere, old tool output and
  * tool arguments (usually whole file bodies) are cut to a few lines, long
  * messages are clipped. The latest turn keeps its tool output up to 2000
  * bytes so the model still sees what it just did.
  */
-AgentChatMessage[] compactConversation(const(AgentChatMessage)[] conversation)
+AgentChatMessage[] compactConversation(const(AgentChatMessage)[] conversation,
+                                       size_t keepLast = 0)
 {
     ptrdiff_t lastUser = -1;
     foreach (i, ref m; conversation)
@@ -191,7 +207,8 @@ AgentChatMessage[] compactConversation(const(AgentChatMessage)[] conversation)
     {
         auto c = AgentChatMessage(m.role, m.content, m.toolCallID,
                                   m.toolCalls, "");
-        immutable old = cast(ptrdiff_t) i < lastUser;
+        immutable old = cast(ptrdiff_t) i < lastUser
+            || (keepLast > 0 && i + keepLast < conversation.length);
         final switch (m.role == "tool" ? 0 : m.role == "assistant" ? 1 : 2)
         {
             case 0:

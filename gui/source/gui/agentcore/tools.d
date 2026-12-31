@@ -618,6 +618,109 @@ private final class AgentLspTool : AgentTool
     }
 }
 
+private JSONValue motionSchema(string fileDescription)
+{
+    JSONValue[string] file, project, properties, schema;
+    file["type"] = JSONValue("string");
+    file["description"] = JSONValue(fileDescription);
+    project["type"] = JSONValue("string");
+    project["description"] = JSONValue("Optional project directory inside the "
+        ~ "open project when the file belongs to a self-contained project "
+        ~ "(e.g. one written by import_joint); `file` is then relative to it");
+    properties["file"] = JSONValue(file);
+    properties["project"] = JSONValue(project);
+    schema["type"] = JSONValue("object");
+    schema["properties"] = JSONValue(properties);
+    return JSONValue(schema);
+}
+
+/// The directory a motion tool runs in: the open project, or a project
+/// directory inside it.
+private string motionProject(JSONValue input, string projectRoot)
+{
+    immutable sub = agentStringField(input, "project");
+    if (!sub.length) return absolutePath(projectRoot);
+    return resolveProjectPath(projectRoot, sub);
+}
+
+/// Downloads a catalogue joint and writes it as a ready project.
+private final class AgentImportTool : AgentTool
+{
+    string name() { return "import_joint"; }
+    string description()
+    {
+        return "Import a joint of the github.com/IxDay/carpentry catalogue "
+            ~ "(give its id, e.g. hako-sen-tsugi) into a new directory of the "
+            ~ "project: downloads the joint, builds one file per timber and the "
+            ~ "reference staged take-apart motion from the catalogue animation. "
+            ~ "Then run check_motion with project=<dir>, file=motion.d. "
+            ~ "Use this instead of rebuilding a catalogue joint by hand.";
+    }
+    JSONValue inputSchema()
+    {
+        JSONValue[string] id, dir, properties, schema;
+        id["type"] = JSONValue("string");
+        id["description"] = JSONValue("Catalogue id, e.g. hako-sen-tsugi");
+        dir["type"] = JSONValue("string");
+        dir["description"] = JSONValue("New directory inside the project (default joints/<id>)");
+        properties["id"] = JSONValue(id);
+        properties["dir"] = JSONValue(dir);
+        schema["type"] = JSONValue("object");
+        schema["properties"] = JSONValue(properties);
+        schema["required"] = JSONValue([JSONValue("id")]);
+        return JSONValue(schema);
+    }
+
+    JSONValue execute(JSONValue input, string projectRoot, bool delegate() cancelled,
+                      AgentChangeRecorder recorder = null,
+                      scope void delegate(string) progress = null)
+    {
+        if (wasCancelled(cancelled)) return textResult("cancelled", true);
+        immutable id = agentStringField(input, "id");
+        if (!id.length) return textResult("missing id", true);
+        auto dir = agentStringField(input, "dir");
+        if (!dir.length) dir = "joints/" ~ id;
+        try
+        {
+            immutable target = resolveProjectPath(projectRoot, dir);
+            import std.file : thisExePath, exists;
+            if (exists(target))
+                return textResult(dir ~ " already exists; pick another dir or "
+                    ~ "edit it in place.", true);
+            ProcSpec spec;
+            spec.argv = [thisExePath(), "--fetch-joint", id, "--out", target];
+            spec.workDir = projectRoot;
+            spec.timeoutSeconds = 300;
+            spec.maxOutput = 64 * 1024;
+            spec.label = "import_joint " ~ id;
+            auto run = runBounded(spec, cancelled);
+            if (run.timedOut) return textResult("import_joint timed out", true);
+            if (run.cancelled) return textResult("cancelled", true);
+            if (run.status != 0) return textResult(run.output, true);
+            // Verify at once, so the agent gets the verdict with the import.
+            ProcSpec check;
+            check.argv = [thisExePath(), "--check-motion", target, "motion.d"];
+            check.workDir = target;
+            check.timeoutSeconds = 300;
+            check.maxOutput = 64 * 1024;
+            check.label = "import_joint check " ~ id;
+            auto verdict = runBounded(check, cancelled);
+            immutable clean = verdict.status == 0;
+            return textResult(run.output ~ "\n\n" ~ verdict.output
+                ~ (clean
+                    ? "\nDONE: " ~ dir ~ " is a complete project (main.d opens the joint "
+                      ~ "and its animation; one file per timber). The motion is the "
+                      ~ "catalogue's own and has been checked collision-free. Nothing "
+                      ~ "else is needed: do not rebuild, copy or move files. Answer the "
+                      ~ "user with a short summary."
+                    : "\nThe imported motion has collisions: use plan_motion with project=\""
+                      ~ dir ~ "\" file=\"motion.d\" then check_motion."),
+                !clean);
+        }
+        catch (Exception e) return textResult(e.msg, true);
+    }
+}
+
 /// Runs the collision calculator on a motion file, in a separate dcad process
 /// (`dcad-gui --check-motion`), so the GUI's loaded plugin is not touched and a
 /// failure in OCCT cannot take the editor down.
@@ -633,7 +736,7 @@ private final class AgentMotionTool : AgentTool
             ~ "size and which axis shifts would clear it. Run it after every "
             ~ "change to a motion and fix everything it reports.";
     }
-    JSONValue inputSchema() { return simpleSchema("file", "Project-relative motion file, e.g. floor/motion.d (default motion.d)"); }
+    JSONValue inputSchema() { return motionSchema("Project-relative motion file, e.g. floor/motion.d (default motion.d)"); }
 
     JSONValue execute(JSONValue input, string projectRoot, bool delegate() cancelled,
                       AgentChangeRecorder recorder = null,
@@ -647,7 +750,7 @@ private final class AgentMotionTool : AgentTool
             resolveProjectPath(projectRoot, file);
             import std.file : thisExePath;
             ProcSpec spec;
-            spec.argv = [thisExePath(), "--check-motion", absolutePath(projectRoot), file];
+            spec.argv = [thisExePath(), "--check-motion", motionProject(input, projectRoot), file];
             spec.workDir = projectRoot;
             spec.timeoutSeconds = 300;
             spec.maxOutput = 128 * 1024;
@@ -675,6 +778,58 @@ private final class AgentMotionTool : AgentTool
     }
 }
 
+/// Finds a collision-free take-apart (`dcad-gui --plan-motion`), in a separate
+/// process like check_motion.
+private final class AgentPlanTool : AgentTool
+{
+    string name() { return "plan_motion"; }
+    string description()
+    {
+        return "Find a collision-free take-apart order for an assembly. "
+            ~ "Takes the file's parts and the exploded offsets of its current "
+            ~ "motion as the goal and returns the moves (which part leaves "
+            ~ "first, along which axes) plus a ready motion.d using "
+            ~ "stagedLoop. Use it when check_motion reports collisions that "
+            ~ "moving parts straight to their exploded position cannot avoid.";
+    }
+    JSONValue inputSchema() { return motionSchema("Motion file, e.g. joints/a/motion.d (default motion.d)"); }
+
+    JSONValue execute(JSONValue input, string projectRoot, bool delegate() cancelled,
+                      AgentChangeRecorder recorder = null,
+                      scope void delegate(string) progress = null)
+    {
+        if (wasCancelled(cancelled)) return textResult("cancelled", true);
+        auto file = pathField(input);
+        if (!file.length) file = "motion.d";
+        try
+        {
+            resolveProjectPath(projectRoot, file);
+            import std.file : thisExePath;
+            ProcSpec spec;
+            spec.argv = [thisExePath(), "--plan-motion", motionProject(input, projectRoot), file];
+            spec.workDir = projectRoot;
+            spec.timeoutSeconds = 600;
+            spec.maxOutput = 128 * 1024;
+            spec.label = "plan_motion " ~ file;
+            auto run = runBounded(spec, cancelled,
+                (string tail, double seconds) {
+                    if (progress !is null)
+                        progress("planning " ~ file ~ " ("
+                                 ~ (cast(int) seconds).to!string ~ " s)");
+                });
+            if (run.timedOut)
+                return textResult("plan_motion did not finish in 600 s and was stopped.", true);
+            if (run.cancelled) return textResult("cancelled", true);
+            if (run.status < 0)
+                return textResult("plan_motion crashed (signal " ~ (-run.status).to!string
+                    ~ "). Output so far:\n" ~ run.output, true);
+            return textResult(run.output.length ? run.output : "no output",
+                              run.status != 0);
+        }
+        catch (Exception e) return textResult(e.msg, true);
+    }
+}
+
 final class AgentToolRegistry
 {
     private AgentTool[string] tools;
@@ -689,6 +844,8 @@ final class AgentToolRegistry
         register(new AgentShellTool);
         register(new AgentSubagentTool(subagentRunner));
         register(new AgentMotionTool);
+        register(new AgentPlanTool);
+        register(new AgentImportTool);
         if (g_codeIntel !is null)
         {
             register(new AgentLspTool("lsp_diagnostics",

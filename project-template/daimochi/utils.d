@@ -19,6 +19,8 @@ extern(C) nothrow @nogc
                                double rotZDeg, double dx, double dy, double dz,
                                void** out_);
     int dcad_make_compound(const(void)** shapes, int n, void** out_);
+    int dcad_guarded_polyhedron(const(double)* pts, const(int)* counts, int nFaces,
+                                void** out_);
 }
 
 private Shape fromNative(void* p)
@@ -26,6 +28,28 @@ private Shape fromNative(void* p)
     auto shape = new Shape(*cast(TopoDS_Shape*) p);
     dcad_shape_free(p);
     return shape;
+}
+
+/// A solid from planar polygon faces, vertices in millimetres:
+///   polyhedron([ [[0,0,0],[10,0,0],[10,10,0],[0,10,0]], ... ])
+/// Each face is a list of its corner points (any winding, concave allowed, no
+/// holes). The faces must close up into a watertight shell. Use it for
+/// geometry given as faces (an imported model, a joint described by its face
+/// polygons); build ordinary timber with `block`.
+Shape polyhedron(double[3][][] faces)
+{
+    double[] pts;
+    int[] counts;
+    foreach (face; faces)
+    {
+        counts ~= cast(int) face.length;
+        foreach (v; face) pts ~= v[];
+    }
+    void* made;
+    checkOcct(dcad_guarded_polyhedron(pts.ptr, counts.ptr,
+                                      cast(int) faces.length, &made),
+              "polyhedron");
+    return fromNative(made);
 }
 
 /// A box from two opposite corners, both in millimetres.

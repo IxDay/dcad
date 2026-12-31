@@ -51,68 +51,87 @@ private void removeQuietly(string dir)
     catch (Exception) {}
 }
 
+/// A project file run, with everything the collision tools need. Keep it
+/// alive while the shapes are used: they belong to the loaded plugin.
+final class LoadedMotion
+{
+    ScriptHost host;
+    PartInfo[] parts;
+    const(void)*[] shapes;
+    Vec3[][] keyframes;
+    string error;
+    string note;          // set when there is nothing to check
+    private string work;
+
+    ~this() { removeQuietly(work); }
+}
+
+/// Compile and run `file` of `projectDir`; collect parts, shapes and keyframes.
+LoadedMotion loadMotion(string projectDir, string file)
+{
+    auto lm = new LoadedMotion;
+    immutable root = resourceRoot();
+    lm.work = buildPath(tempDir(), "dcad-motion-" ~ processId.to!string);
+    mkdirRecurse(lm.work);
+    lm.host = new ScriptHost(lm.work, root, projectDir);
+    immutable path = buildPath(projectDir, file);
+    if (!exists(path))
+    {
+        lm.error = "no such file: " ~ file;
+        return lm;
+    }
+    auto source = readText(path);
+    auto prepared = lm.host.prepare(source, null);
+    auto run = lm.host.runPrepared(prepared, source);
+    if (!run.ok())
+    {
+        lm.error = run.error.length ? run.error : "the file failed to run";
+        return lm;
+    }
+    immutable count = lm.host.animPartCount();
+    immutable frames = lm.host.animPoseFrames();
+    if (count < 2 || frames < 2)
+    {
+        lm.note = "Motion check: " ~ file ~ " has "
+            ~ (count < 2 ? "fewer than two parts" : "no motion (dcadPoses)")
+            ~ ", nothing to check.";
+        return lm;
+    }
+    foreach (i; 0 .. count)
+    {
+        auto shape = lm.host.animPartShape(i);
+        lm.shapes ~= shape;
+        PartInfo info;
+        info.id = lm.host.animPartId(i);
+        info.name = lm.host.animPartName(i);
+        if (shape !is null) dcad_bbox(shape, info.box.ptr);
+        lm.parts ~= info;
+    }
+    foreach (f; 0 .. frames)
+    {
+        auto offsets = lm.host.animPose(cast(double) f / (frames - 1), count);
+        Vec3[] row;
+        foreach (i; 0 .. count)
+            row ~= [offsets[i * 3], offsets[i * 3 + 1], offsets[i * 3 + 2]];
+        lm.keyframes ~= row;
+    }
+    return lm;
+}
+
 /// Run `file` of `projectDir` and check its motion.
 MotionReport checkProjectMotion(string projectDir, string file,
                                 CheckOptions options = CheckOptions())
 {
     MotionReport report;
-    immutable root = resourceRoot();
-    immutable work = buildPath(tempDir(), "dcad-motion-" ~ processId.to!string);
-    mkdirRecurse(work);
-    scope(exit) removeQuietly(work);
-
-    auto host = new ScriptHost(work, root, projectDir);
-    immutable path = buildPath(projectDir, file);
-    if (!exists(path))
-    {
-        report.error = "no such file: " ~ file;
-        return report;
-    }
-    auto source = readText(path);
-    auto prepared = host.prepare(source, null);
-    auto run = host.runPrepared(prepared, source);
-    if (!run.ok())
-    {
-        report.error = run.error.length ? run.error : "the file failed to run";
-        return report;
-    }
+    auto lm = loadMotion(projectDir, file);
+    if (lm.error.length) { report.error = lm.error; return report; }
     report.ran = true;
-
-    immutable count = host.animPartCount();
-    immutable frames = host.animPoseFrames();
-    if (count < 2 || frames < 2)
-    {
-        report.text = "Motion check: " ~ file ~ " has "
-            ~ (count < 2 ? "fewer than two parts" : "no motion (dcadPoses)")
-            ~ ", nothing to check.";
-        return report;
-    }
-
-    const(void)*[] shapes;
-    foreach (i; 0 .. count)
-    {
-        auto shape = host.animPartShape(i);
-        shapes ~= shape;
-        PartInfo info;
-        info.id = host.animPartId(i);
-        info.name = host.animPartName(i);
-        if (shape !is null) dcad_bbox(shape, info.box.ptr);
-        report.parts ~= info;
-    }
-
-    Vec3[][] keyframes;
-    foreach (f; 0 .. frames)
-    {
-        auto offsets = host.animPose(cast(double) f / (frames - 1), count);
-        Vec3[] row;
-        foreach (i; 0 .. count)
-            row ~= [offsets[i * 3], offsets[i * 3 + 1], offsets[i * 3 + 2]];
-        keyframes ~= row;
-    }
-
-    report.check = checkMotion(report.parts, keyframes, occtOverlap(shapes),
+    if (lm.note.length) { report.text = lm.note; return report; }
+    report.parts = lm.parts;
+    report.check = checkMotion(lm.parts, lm.keyframes, occtOverlap(lm.shapes),
                                options);
-    report.text = describe(report.check, report.parts, frameNames(frames));
+    report.text = describe(report.check, report.parts,
+                           frameNames(lm.keyframes.length));
     return report;
 }
 
