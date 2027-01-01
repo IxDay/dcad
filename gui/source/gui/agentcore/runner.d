@@ -7,11 +7,11 @@
  */
 module gui.agentcore.runner;
 
-import gui.debuglog : dlog;
+import gui.debuglog : debugEnabled, dlog, dlogBlock;
 import std.algorithm : canFind, min, sort;
 import std.format : format;
 import std.json : JSONType, JSONValue, parseJSON;
-import std.string : strip;
+import std.string : endsWith, strip;
 
 import gui.agentcore.credentials : AgentCredential;
 import gui.agentcore.events : AgentEvent, decodeAgentEvent;
@@ -278,11 +278,21 @@ final class AgentSessionRunner
             return cancelled !is null && cancelled();
         }
 
+        // `/fix-motion` and `/import-joint` are scripted turns: the tools run
+        // in a fixed order and the model is never called.
+        immutable scripted = scriptedTurn(prompt, activeFile, messages, emit,
+                                          &isCancelled, approve, changes,
+                                          &saveCheckpoint);
+        if (scripted == ScriptedResult.finished) return;
+        immutable alreadyStarted = scripted == ScriptedResult.continued;
+
+        size_t loggedMessages;
         foreach (step; 0 .. maxSteps)
         {
             if (isCancelled()) return interrupted(emit);
 
-            if (step == 0) emit(event("session.execution.started", baseData()));
+            if (step == 0 && !alreadyStarted)
+                emit(event("session.execution.started", baseData()));
             emit(event("session.step.started", baseData()));
 
             auto request = AgentHTTPRequest();
@@ -308,6 +318,27 @@ final class AgentSessionRunner
             immutable model = credential.model.length
                 ? credential.model : bigPickleModel;
             shrinkMessages(messages, contextBudgetBytes(), 12);
+            if (debugEnabled())
+            {
+                // The prompt the model sees: everything new since the last
+                // request (the system prompt and the task on the first one).
+                if (step == 0) loggedMessages = 0;
+                if (loggedMessages > messages.length) loggedMessages = 0;
+                string text;
+                foreach (i; loggedMessages .. messages.length)
+                {
+                    auto m = messages[i];
+                    text ~= "<" ~ m.role ~ (m.toolCallID.length ? " " ~ m.toolCallID : "") ~ ">\n"
+                          ~ m.content ~ "\n";
+                    if (m.toolCalls.type == JSONType.array)
+                        text ~= "tool calls: " ~ (cast() m.toolCalls).toString() ~ "\n";
+                }
+                loggedMessages = messages.length;
+                dlogBlock(format("PROMPT step %d to %s (%d messages, ~%d tokens, %d tools)",
+                                 step, model, messages.length,
+                                 contextStats(messages).tokens(),
+                                 tools.toolSchemas.length), text);
+            }
             request.body = makeChatRequest(model, messages,
                                            JSONValue(tools.toolSchemas)).toString();
             int shrinks;
@@ -657,6 +688,225 @@ final class AgentSessionRunner
             result ~= JSONValue(encoded);
         }
         return result;
+    }
+
+    /// Append an assistant message that calls `name`, run it, return its text.
+    private string scriptedCall(string name, string arguments,
+                                ref AgentChatMessage[] messages,
+                                scope void delegate(AgentEvent) emit,
+                                scope bool delegate() cancelled,
+                                scope AgentPermissionApprover approve,
+                                AgentChangeRecorder changes, ref int counter)
+    {
+        PendingToolCall[int] calls;
+        immutable id = format("script_%d", counter++);
+        calls[0] = PendingToolCall(id, name, arguments);
+        messages ~= AgentChatMessage("assistant", "", "",
+                                     JSONValue(encodeToolCalls(calls)), "");
+        executeCalls(calls, messages, emit, cancelled, approve, changes);
+        return messages[$ - 1].content;
+    }
+
+    /// What a prompt asks for that dcad can do without the model.
+    private struct Route
+    {
+        enum Kind { none, fixMotion, importJoint }
+        Kind kind;
+        string target;       // motion file, or catalogue id
+        string dir;          // import directory (optional)
+        bool explicit;       // a slash command: answer without the model
+        bool collisions;     // the request is about collisions: may rewrite the motion
+    }
+
+    /// Slash commands, and natural requests that are clearly one of the
+    /// scripted jobs ("fix the collisions of the animation", a link to a
+    /// catalogue joint), so users never need to know the commands exist.
+    private Route routePrompt(string prompt, string activeFile)
+    {
+        import std.file : exists;
+        import std.path : buildPath, dirName;
+        import std.regex : matchFirst, regex;
+        import std.string : split, toLower;
+        Route r;
+        auto words = strip(prompt).split;
+        if (words.length == 0) return r;
+
+        if (words[0] == "/import-joint")
+        {
+            r.kind = Route.Kind.importJoint;
+            r.explicit = true;
+            if (words.length > 1) r.target = words[1];
+            if (words.length > 2) r.dir = words[2];
+            return r;
+        }
+        immutable lower = toLower(strip(prompt));
+        string motionFile(string hint)
+        {
+            auto explicitPath = matchFirst(hint, regex(`[\w./-]*motion\.d`));
+            if (!explicitPath.empty && exists(buildPath(projectRoot, explicitPath.hit)))
+                return explicitPath.hit;
+            auto joint = matchFirst(hint, regex(`joints/([\w-]+)`));
+            if (!joint.empty)
+            {
+                immutable candidate = "joints/" ~ joint[1] ~ "/motion.d";
+                if (exists(buildPath(projectRoot, candidate))) return candidate;
+            }
+            return null;
+        }
+        if (words[0] == "/fix-motion")
+        {
+            r.kind = Route.Kind.fixMotion;
+            r.explicit = true;
+            r.target = words.length > 1 ? words[1]
+                : (activeFile.endsWith("motion.d") ? activeFile : "motion.d");
+            return r;
+        }
+
+        // Natural language. Catalogue joint by link or id.
+        auto catalogue = matchFirst(lower,
+            regex(`carpentry/(?:#|tree/\w+/joints/|joints/|docs/#)([a-z0-9-]+)`));
+        if (!catalogue.empty && !matchFirst(lower,
+                regex(`animation|motion|joint|build|import|reproduce|recreate|make`)).empty)
+        {
+            r.kind = Route.Kind.importJoint;
+            r.target = catalogue[1];
+            return r;
+        }
+        // Fixing a motion that collides.
+        immutable wantsFix = !matchFirst(lower, regex(
+            `collid|collision|overlap|intersect|clip|go(es)? (through|over)|pass(es)? through|interpenetrat|broken|fix|wrong|not working|doesn.t work|bad`)).empty;
+        immutable aboutMotion = !matchFirst(lower, regex(
+            `animation|motion|take.?apart|explod|keyframe|move`)).empty;
+        immutable builds = !matchFirst(lower, regex(
+            `\b(create|design|add a|new part|new joint|make a|draw)\b`)).empty;
+        if (wantsFix && aboutMotion && !builds)
+        {
+            auto file = motionFile(lower);
+            if (!file.length && activeFile.length)
+            {
+                if (activeFile.endsWith("motion.d")) file = activeFile;
+                else if (exists(buildPath(projectRoot, dirName(activeFile), "motion.d")))
+                    file = buildPath(dirName(activeFile), "motion.d");
+            }
+            if (!file.length && exists(buildPath(projectRoot, "motion.d")))
+                file = "motion.d";
+            if (file.length)
+            {
+                r.kind = Route.Kind.fixMotion;
+                r.target = file;
+                r.collisions = !matchFirst(lower, regex(
+                    `collid|collision|overlap|intersect|clip|through|over the (texture|wood|part)|interpenetrat`)).empty;
+            }
+        }
+        return r;
+    }
+
+    private enum ScriptedResult { none, finished, continued }
+
+    /// Run the scripted pipeline a prompt maps to. `finished`: the answer is
+    /// given and the turn is over; `continued`: the tools ran but the model
+    /// should carry on with what is left of the request.
+    private ScriptedResult scriptedTurn(string prompt, string activeFile,
+                              ref AgentChatMessage[] messages,
+                              scope void delegate(AgentEvent) emit,
+                              scope bool delegate() cancelled,
+                              scope AgentPermissionApprover approve,
+                              AgentChangeRecorder changes,
+                              scope void delegate() save)
+    {
+        import std.string : split;
+        immutable route = routePrompt(prompt, activeFile);
+        if (route.kind == Route.Kind.none) return ScriptedResult.none;
+
+        int counter;
+        string answer;
+        bool solved;
+        emit(event("session.execution.started", baseData()));
+        JSONValue args(string[string] fields)
+        {
+            JSONValue[string] o;
+            foreach (k, v; fields)
+                o[k] = v == "true" ? JSONValue(true) : JSONValue(v);
+            return JSONValue(o);
+        }
+
+        if (route.kind == Route.Kind.importJoint)
+        {
+            if (!route.target.length)
+                answer = "Usage: /import-joint <catalogue id> [directory]  "
+                    ~ "(for example /import-joint hako-sen-tsugi)";
+            else
+            {
+                string[string] a = ["id": route.target];
+                if (route.dir.length) a["dir"] = route.dir;
+                answer = scriptedCall("import_joint", args(a).toString(), messages,
+                                      emit, cancelled, approve, changes, counter);
+                solved = answer.canFind("DONE:");
+            }
+        }
+        else
+        {
+            // Check; when it collides, plan and apply.
+            immutable file = route.target;
+            string[string] a = ["file": file];
+            auto first = scriptedCall("check_motion", args(a).toString(), messages,
+                                      emit, cancelled, approve, changes, counter);
+            if (first.canFind("No collisions"))
+            {
+                answer = file ~ " has no collisions.";
+                solved = route.explicit;     // a natural request may mean more
+            }
+            else if (first.canFind("could not run"))
+                answer = "The motion does not compile or run, so it cannot be "
+                    ~ "planned automatically:\n" ~ first;
+            else if (!route.explicit && !route.collisions)
+                answer = first;     // not asked to rewrite: the model decides
+            else
+            {
+                a["apply"] = "true";
+                auto second = scriptedCall("plan_motion", args(a).toString(),
+                                           messages, emit, cancelled, approve,
+                                           changes, counter);
+                solved = second.canFind("DONE:");
+                answer = solved
+                    ? file ~ " rewritten with a collision-free, staged take-apart "
+                      ~ "(undo restores the old one).\n\n" ~ second
+                    : "Automatic planning did not find a collision-free order.\n\n"
+                      ~ second;
+            }
+        }
+        if (isCancelledAny(cancelled)) { interrupted(emit); return ScriptedResult.finished; }
+
+        // Finish here for commands, and for short natural requests the
+        // pipeline fully settled; otherwise the model carries on, seeing the
+        // tool results above.
+        immutable simple = strip(prompt).split.length <= 30;
+        if (route.explicit || (solved && simple))
+        {
+            JSONValue[string] dataObj = baseDataObject();
+            dataObj["assistantMessageID"] = JSONValue(assistantID);
+            dataObj["ordinal"] = JSONValue(0L);
+            dataObj["delta"] = JSONValue(answer);
+            emit(event("session.text.delta", JSONValue(dataObj)));
+            messages ~= AgentChatMessage("assistant", answer);
+            save();
+            stageChanges(changes, emit);
+            emit(event("session.execution.succeeded", baseData()));
+            emit(event("session.idle", baseData()));
+            return ScriptedResult.finished;
+        }
+        messages ~= AgentChatMessage("user",
+            "dcad already ran the tools above automatically for this request "
+            ~ (solved ? "and they succeeded" : "but they did not fully solve it")
+            ~ ". Continue from those results with whatever is left of the "
+            ~ "request; do not repeat what they did.");
+        save();
+        return ScriptedResult.continued;
+    }
+
+    private static bool isCancelledAny(scope bool delegate() cancelled)
+    {
+        return cancelled !is null && cancelled();
     }
 
     private void executeCalls(ref PendingToolCall[int] calls,

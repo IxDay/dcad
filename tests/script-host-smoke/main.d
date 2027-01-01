@@ -367,6 +367,22 @@ int main(string[] args)
         return 1;
     }
 
+    // Code that does not compile must not cost the loaded animation: the
+    // preview keeps the previous model until a run works.
+    auto broken = host.run(readText(buildPath(root, "gui/scripts/module-assembly.d"))
+                           ~ "\nthis is not D code;\n");
+    if (broken.ok())
+    {
+        stderr.writeln("a script with a syntax error ran");
+        return 1;
+    }
+    if (host.animPartCount() != 18 || host.animPose(0.5, 18).length != 54)
+    {
+        stderr.writeln("a failed compile dropped the previous animation: parts ",
+                       host.animPartCount());
+        return 1;
+    }
+
     // File > New Project uses the same template; check it compiles and
     // exposes the three joints expected by the parts overlay.
     // The folder chosen in the native picker is the project root itself.

@@ -78,5 +78,11 @@ string agentCommandHelp()
          ~ "/auth <key|public>   save key/URL in .dcad/config.toml\n"
          ~ "/login               sign in to OpenCode Console (device code)\n"
          ~ "/logout              forget the console login\n"
-         ~ "/status              show session and agent state\n";
+         ~ "/status              show session and agent state\n"
+         ~ "(plain requests such as \"the animation collides, fix it\" or a link to a\n"
+         ~ " catalogue joint run these automatically, without the model)\n"
+         ~ "/fix-motion [file]   check a motion and, if it collides, plan and write a\n"
+         ~ "                     collision-free staged one (no model call, seconds)\n"
+         ~ "/import-joint <id>   import a carpentry catalogue joint with its motion\n"
+         ~ "                     (no model call)\n";
 }

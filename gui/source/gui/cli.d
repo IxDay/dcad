@@ -83,6 +83,7 @@ USAGE
   dcad-gui --plan-motion [project] <file.d> [--out motion.d] [--json] [options]
   dcad-gui --glb-motion <file.glb> [--source <source.json>]
   dcad-gui --import-joint <source.json> --out <dir> [--glb <file.glb>]
+  dcad-gui --fetch-joint <id> --out <dir> [--module-prefix a.b]
   dcad-gui --help | -h
 
 OPENING A PROJECT
@@ -123,6 +124,10 @@ MODES
                             in which order, in dcad's frame (mm, Z up)
       --source <source.json>  the joint's source, to know which end of the
                             animation is the closed joint
+  --fetch-joint <id>        download a github.com/IxDay/carpentry catalogue joint
+                            (joints/<id>.glb + joints/sources/<id>.json) and
+                            import it as above; --module-prefix makes it an
+                            element of an existing project (joints.<id>.*)
   --import-joint <source.json>
                             build a dcad project from a catalogue joint: one
                             file per timber (planar faces -> polyhedron), the

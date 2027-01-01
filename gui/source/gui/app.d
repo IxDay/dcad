@@ -1075,6 +1075,9 @@ void guiMain(string[] args)
     // Explorer actions. Dialogs and moves run after the tree is drawn, never
     // while it is being walked.
     bool runAfterOpen;
+    /// A save asks for a run: the preview follows the saved file, and keeps
+    /// the previous model and animation when the new code does not compile.
+    bool runAfterSave;
     // SVG preview: replaces the 3D viewport while an .svg file is selected.
     bool showSvg;
     void* svgTex;
@@ -1240,6 +1243,11 @@ void guiMain(string[] args)
                 break;
             case "logout":
                 agent.logout();
+                break;
+            case "fix-motion":
+            case "import-joint":
+                if (agent.busy) agent.note("Stop the current turn first");
+                else agent.send(input, currentFile);
                 break;
             case "status":
             {
@@ -1702,6 +1710,7 @@ void guiMain(string[] args)
         write(target, editorText);
         lsp.saveDocument(currentFile, editorText);
         status = "Saved " ~ target;
+        if (currentFile.endsWith(".d")) runAfterSave = true;
         nextGitRefresh = 0;     // the Explorer colours follow the save
         updateTitle();
     }
@@ -2047,12 +2056,14 @@ void guiMain(string[] args)
         }
         else
         {
-            viewport.clearMesh();
-            hasAnimation = false;
-            animPlaying = false;
+            // Keep what is on screen (model, animation, playback): a typo in a
+            // saved file should not blank the preview. The error is shown
+            // below the editor; the next successful run replaces the preview.
             lastError = result.error;
             showError = true;
-            status = "Script failed - see error below";
+            status = hasAnimation || currentShape !is null
+                ? "Script failed - the previous preview is kept; see error below"
+                : "Script failed - see error below";
         }
     }
 
@@ -2510,6 +2521,9 @@ void guiMain(string[] args)
         // the script host.
         bool doRun = dcad_gui_key_chord_pressed(modCtrl | keyEnter) != 0;
         suppressRun = false;
+        if (dcad_gui_key_chord_pressed(modCtrl | keyS) != 0 && !svgFull
+            && currentFile.length)
+            saveCurrentFile();
 
         // ---------------- Project sidebar (always visible) ----------------
         dcad_gui_set_next_window_pos(0, 0, condAlways);
@@ -3360,8 +3374,9 @@ void guiMain(string[] args)
         if (!svgFull) dcad_gui_end();
 
         // Run after the editor frame so text is up to date.
-        if ((doRun && !suppressRun) || playFromAgentTab)
+        if ((doRun && !suppressRun) || playFromAgentTab || runAfterSave)
         {
+            runAfterSave = false;
             runAfterOpen = false;
             runDueAt = -1;
             playFromAgentTab = false;

@@ -521,6 +521,8 @@ struct PreparedPlugin
 final class ScriptHost
 {
 private:
+    /// Cached image of the last plugin that ran fine (never deleted by us).
+    string lastGoodPlugin;
     string workDir;
     string repoRoot;
     string[] linkArgs;
@@ -730,9 +732,27 @@ public:
     /// fail-soft fallback, matching the old cache behaviour.
     RunResult runPrepared(PreparedPlugin prepared, string source = null)
     {
-        unload();
+        // A compile error must not cost the loaded plugin: its model and
+        // animation stay usable until code that works replaces them.
         if (!prepared.ok())
             return RunResult(null, prepared.error);
+        auto result = runPreparedImpl(prepared, source);
+        if (result.ok() && !prepared.owned) lastGoodPlugin = prepared.path;
+        if (!result.ok() && lastGoodPlugin.length && lastGoodPlugin != prepared.path
+            && exists(lastGoodPlugin))
+        {
+            // It compiled but failed to load or run: put the previous plugin
+            // back (its shape is discarded; its animation is what the preview
+            // keeps playing).
+            unload();
+            loadPlugin(lastGoodPlugin, false);
+        }
+        return result;
+    }
+
+    private RunResult runPreparedImpl(PreparedPlugin prepared, string source)
+    {
+        unload();
         auto result = loadPlugin(prepared.path, prepared.owned);
         if (!result.ok() && !prepared.owned && source.length)
         {

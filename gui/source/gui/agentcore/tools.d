@@ -679,7 +679,8 @@ private final class AgentImportTool : AgentTool
         immutable id = agentStringField(input, "id");
         if (!id.length) return textResult("missing id", true);
         auto dir = agentStringField(input, "dir");
-        if (!dir.length) dir = "joints/" ~ id;
+        import std.array : replace;
+        if (!dir.length) dir = "joints/" ~ id.replace("-", "_");
         try
         {
             immutable target = resolveProjectPath(projectRoot, dir);
@@ -688,7 +689,16 @@ private final class AgentImportTool : AgentTool
                 return textResult(dir ~ " already exists; pick another dir or "
                     ~ "edit it in place.", true);
             ProcSpec spec;
-            spec.argv = [thisExePath(), "--fetch-joint", id, "--out", target];
+            // The joint becomes an element of this project: module names
+            // follow its directory (joints/hako_sen_tsugi -> joints.hako_sen_tsugi).
+            import std.array : split;
+            import std.regex : matchFirst, regex;
+            immutable cleanDir = dir.replace("\\", "/");
+            if (matchFirst(cleanDir, regex(`^[A-Za-z_][A-Za-z0-9_]*(/[A-Za-z_][A-Za-z0-9_]*)*$`)).empty)
+                return textResult("dir must be made of identifier-like folder names "
+                    ~ "(letters, digits, underscores), e.g. joints/hako_sen_tsugi.", true);
+            spec.argv = [thisExePath(), "--fetch-joint", id, "--out", target,
+                         "--module-prefix", cleanDir.replace("/", ".")];
             spec.workDir = projectRoot;
             spec.timeoutSeconds = 300;
             spec.maxOutput = 64 * 1024;
@@ -699,8 +709,9 @@ private final class AgentImportTool : AgentTool
             if (run.status != 0) return textResult(run.output, true);
             // Verify at once, so the agent gets the verdict with the import.
             ProcSpec check;
-            check.argv = [thisExePath(), "--check-motion", target, "motion.d"];
-            check.workDir = target;
+            check.argv = [thisExePath(), "--check-motion", absolutePath(projectRoot),
+                          dir ~ "/motion.d"];
+            check.workDir = projectRoot;
             check.timeoutSeconds = 300;
             check.maxOutput = 64 * 1024;
             check.label = "import_joint check " ~ id;
@@ -708,13 +719,13 @@ private final class AgentImportTool : AgentTool
             immutable clean = verdict.status == 0;
             return textResult(run.output ~ "\n\n" ~ verdict.output
                 ~ (clean
-                    ? "\nDONE: " ~ dir ~ " is a complete project (main.d opens the joint "
-                      ~ "and its animation; one file per timber). The motion is the "
+                    ? "\nDONE: " ~ dir ~ " is now an element of the project (one file per "
+                      ~ "timber; assembly.d is the closed joint, motion.d the animation). The motion is the "
                       ~ "catalogue's own and has been checked collision-free. Nothing "
                       ~ "else is needed: do not rebuild, copy or move files. Answer the "
                       ~ "user with a short summary."
-                    : "\nThe imported motion has collisions: use plan_motion with project=\""
-                      ~ dir ~ "\" file=\"motion.d\" then check_motion."),
+                    : "\nThe imported motion has collisions: use plan_motion with file=\""
+                      ~ dir ~ "/motion.d\" (apply=true)."),
                 !clean);
         }
         catch (Exception e) return textResult(e.msg, true);
@@ -854,7 +865,8 @@ private final class AgentPlanTool : AgentTool
             check.maxOutput = 64 * 1024;
             check.label = "plan_motion check " ~ file;
             auto verdict = runBounded(check, cancelled);
-            return textResult(run.output ~ "\n\n" ~ verdict.output
+            import std.array : replace;
+            return textResult(run.output.replace(staged, target) ~ "\n\n" ~ verdict.output
                 ~ (verdict.status == 0 ? "\nDONE: " ~ file ~ " now holds the "
                     ~ "collision-free motion. Nothing else to do for the motion."
                     : "\nThe written motion still reports problems (above)."),

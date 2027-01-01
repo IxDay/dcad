@@ -162,6 +162,20 @@ void dlog(Args...)(string fmt, Args args)
     emitLine(text);
 }
 
+/// Log a large block (a model prompt) in verbose mode only: it goes to the log
+/// file and stderr but not to the crash report's small ring buffer.
+void dlogBlock(string title, string text)
+{
+    if (!g_on || !g_verbose) return;
+    immutable ms = (MonoTime.currTime - g_start).total!"msecs";
+    immutable block = format("[%8d.%03d] %s\n%s\n[%8d.%03d] ---- end %s ----\n",
+                             ms / 1000, ms % 1000, title, text,
+                             ms / 1000, ms % 1000, title);
+    synchronized (g_lock) rawWrite(block);
+    import std.stdio : stderr;
+    try stderr.write("[debug] ", block); catch (Exception) {}
+}
+
 /// Record a named value that is included in a crash report. Passing an
 /// empty value clears the key.
 void debugState(string key, string value)
