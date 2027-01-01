@@ -30,7 +30,7 @@ import gui.agentcore.transport : AgentHTTPRequest, AgentHTTPResult, AgentTranspo
 import gui.agentcore.conversation : clipToolResult, compactConversation, contextStats;
 import core.thread : Thread;
 import std.file : thisExePath;
-import core.time : msecs;
+import core.time : MonoTime, msecs;
 import std.conv : to;
 
 alias AgentPermissionApprover = bool delegate(AgentPermissionRequest request);
@@ -126,6 +126,20 @@ private string agentBasePrompt(string projectRoot)
         ~ "\n  Workspace root folder: " ~ projectRoot
         ~ "\n  Platform: " ~ platformName()
         ~ "\n</env>";
+}
+
+/// Seconds without any model output (text, reasoning or a tool call) before the
+/// request is abandoned and retried. `DCAD_MODEL_STALL` overrides; 0 disables.
+private long modelStallSeconds()
+{
+    import std.process : environment;
+    try
+    {
+        auto v = environment.get("DCAD_MODEL_STALL");
+        if (v.length) return v.to!long;
+    }
+    catch (Exception) {}
+    return 120;
 }
 
 /// Bytes of conversation (about four per token) allowed before old tool output
@@ -306,12 +320,34 @@ final class AgentSessionRunner
             string errorBody;
 
             bool sawData;
+            // Keep-alive frames reset the transport's own timeout, so a model
+            // that accepts the request and never answers would hold the turn
+            // forever (Enter is ignored while a turn runs). Only real content
+            // counts as progress here.
+            auto lastContent = MonoTime.currTime;
+            bool stalled;
+            immutable stallLimit = modelStallSeconds();
+
+            bool cancelOrStall()
+            {
+                if (isCancelled()) return true;
+                if (stallLimit > 0
+                    && (MonoTime.currTime - lastContent).total!"seconds" >= stallLimit)
+                {
+                    stalled = true;
+                    return true;
+                }
+                return false;
+            }
 
             void consumeData(string data)
             {
                 sawData = true;
                 if (isAgentStreamDone(data)) return;
                 auto chunk = parseChatCompletionChunk(data);
+                if (chunk.deltaText.length || chunk.reasoningText.length
+                    || chunk.toolCalls.length || chunk.finishReason != AgentFinishReason.unknown)
+                    lastContent = MonoTime.currTime;
 
                 if (chunk.deltaText.length)
                 {
@@ -374,8 +410,14 @@ final class AgentSessionRunner
             AgentHTTPResult result;
             foreach (attempt; 1 .. maxAttempts + 1)
             {
-                result = transport.stream(request, &consumeChunk, &isCancelled);
+                result = transport.stream(request, &consumeChunk, &cancelOrStall);
                 if (isCancelled()) return interrupted(emit);
+                if (stalled)
+                {
+                    result.status = 0;
+                    result.error = format("the model sent nothing for %d s", stallLimit);
+                    dlog("model stalled for %d s (attempt %d); retrying", stallLimit, attempt);
+                }
                 if (!result.ok && !sawData && shrinks < 3
                     && (errorBody.canFind("context_length")
                         || errorBody.canFind("maximum context length")))
@@ -395,7 +437,7 @@ final class AgentSessionRunner
                     errorBody = null;
                     continue;
                 }
-                if (result.ok || sawData || attempt == maxAttempts
+                if (result.ok || (sawData && !stalled) || attempt == maxAttempts
                     || !isTransientFailure(result, errorBody))
                     break;
 
@@ -418,6 +460,16 @@ final class AgentSessionRunner
                 }
                 parser = new AgentSSEParser();
                 errorBody = null;
+                if (stalled)
+                {
+                    // Start the attempt over: drop what the stalled one built.
+                    stalled = false;
+                    sawData = false;
+                    accumulated = null;
+                    accumulatedReasoning = null;
+                    pendingCalls = null;
+                    lastContent = MonoTime.currTime;
+                }
             }
             if (isCancelled()) return interrupted(emit);
 
