@@ -17,7 +17,7 @@ import gui.agentcore.events : AgentEvent;
 import gui.proc : ProcSpec, runBounded;
 import gui.agentcore.patches : AgentChangeRecorder;
 import gui.agentcore.permissions : agentWildcardMatch;
-import gui.agentcore.schema : agentField, agentStringField, agentUnsignedField;
+import gui.agentcore.schema : agentBoolField, agentField, agentStringField, agentUnsignedField;
 
 version (Windows) private enum pathSep = "\\";
 else private enum pathSep = "/";
@@ -792,7 +792,17 @@ private final class AgentPlanTool : AgentTool
             ~ "stagedLoop. Use it when check_motion reports collisions that "
             ~ "moving parts straight to their exploded position cannot avoid.";
     }
-    JSONValue inputSchema() { return motionSchema("Motion file, e.g. joints/a/motion.d (default motion.d)"); }
+    JSONValue inputSchema()
+    {
+        auto schema = motionSchema("Motion file, e.g. joints/a/motion.d (default motion.d)");
+        JSONValue[string] apply;
+        apply["type"] = JSONValue("boolean");
+        apply["description"] = JSONValue("Write the planned motion into the file "
+            ~ "(same module and imports) and check it; without it only the "
+            ~ "order of moves is reported");
+        schema["properties"].object["apply"] = JSONValue(apply);
+        return schema;
+    }
 
     JSONValue execute(JSONValue input, string projectRoot, bool delegate() cancelled,
                       AgentChangeRecorder recorder = null,
@@ -806,7 +816,12 @@ private final class AgentPlanTool : AgentTool
             resolveProjectPath(projectRoot, file);
             import std.file : thisExePath;
             ProcSpec spec;
-            spec.argv = [thisExePath(), "--plan-motion", motionProject(input, projectRoot), file];
+            immutable apply = agentBoolField(input, "apply");
+            immutable projectDir = motionProject(input, projectRoot);
+            immutable target = buildPath(projectDir, file);
+            immutable staged = target ~ ".plan.tmp";
+            spec.argv = [thisExePath(), "--plan-motion", projectDir, file];
+            if (apply) spec.argv ~= ["--out", staged];
             spec.workDir = projectRoot;
             spec.timeoutSeconds = 600;
             spec.maxOutput = 128 * 1024;
@@ -823,8 +838,27 @@ private final class AgentPlanTool : AgentTool
             if (run.status < 0)
                 return textResult("plan_motion crashed (signal " ~ (-run.status).to!string
                     ~ "). Output so far:\n" ~ run.output, true);
-            return textResult(run.output.length ? run.output : "no output",
-                              run.status != 0);
+            if (!apply || run.status != 0)
+                return textResult(run.output.length ? run.output : "no output",
+                                  run.status != 0);
+            // Install the plan (recorded, so Undo restores the old motion)
+            // and verify it straight away.
+            import std.file : rename, exists;
+            if (recorder !is null)
+                recorder.capture(relativeName(absolutePath(projectRoot), target));
+            rename(staged, target);
+            ProcSpec check;
+            check.argv = [thisExePath(), "--check-motion", projectDir, file];
+            check.workDir = projectDir;
+            check.timeoutSeconds = 300;
+            check.maxOutput = 64 * 1024;
+            check.label = "plan_motion check " ~ file;
+            auto verdict = runBounded(check, cancelled);
+            return textResult(run.output ~ "\n\n" ~ verdict.output
+                ~ (verdict.status == 0 ? "\nDONE: " ~ file ~ " now holds the "
+                    ~ "collision-free motion. Nothing else to do for the motion."
+                    : "\nThe written motion still reports problems (above)."),
+                verdict.status != 0);
         }
         catch (Exception e) return textResult(e.msg, true);
     }

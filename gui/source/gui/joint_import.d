@@ -428,13 +428,15 @@ private string poseLiteral(Vec3[string] offsets, string[] ids, string indent)
 
 /// `motion.d` for the decomposed reference animation.
 string motionSource(Decomposition d, string title,
-                    string origin = "the reference animation")
+                    string origin = "the reference animation",
+                    string moduleLine = null, string assemblyImport = null)
 {
     Vec3[string] zero;
     foreach (id; d.ids) zero[id] = [0.0, 0, 0];
     string code = "/**\n * Take-apart of " ~ title ~ ", from " ~ origin ~ ": every stage is a\n"
         ~ " * straight translation of one or more parts, in the order listed. Verified with `dcad-gui --check-motion motion.d`.\n */\n"
-        ~ "module motion;\n\nimport utils : NamedPart, Pose, stagedLoop;\nimport assembly : jointParts;\n\n"
+        ~ (moduleLine.length ? moduleLine : "module motion;") ~ "\n\nimport utils : NamedPart, Pose, stagedLoop;\n"
+        ~ (assemblyImport.length ? assemblyImport : "import assembly : jointParts;") ~ "\n\n"
         ~ "Pose[] poses()\n{\n    Pose closed = " ~ poseLiteral(zero, d.ids, "    ") ~ ";\n";
     string[] names;
     foreach (i, s; d.stages)
@@ -444,7 +446,7 @@ string motionSource(Decomposition d, string title,
         code ~= "    Pose " ~ name ~ " = " ~ poseLiteral(s.offsets, d.ids, "    ")
               ~ ";\n";
     }
-    code ~= "    return stagedLoop(closed, " ~ names.join(", ") ~ ");\n}\n\n"
+    code ~= "    return stagedLoop(closed, [" ~ names.join(", ") ~ "]);\n}\n\n"
           ~ "/// Run this file on its own: the joint and its take-apart.\n"
           ~ "NamedPart[] dcadParts() { return jointParts(); }\nPose[] dcadPoses() { return poses(); }\n";
     return code;

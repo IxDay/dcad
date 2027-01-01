@@ -60,6 +60,8 @@ final class LoadedMotion
     const(void)*[] shapes;
     Vec3[][] keyframes;
     string error;
+    string projectDir;
+    string file;
     string note;          // set when there is nothing to check
     private string work;
 
@@ -70,6 +72,8 @@ final class LoadedMotion
 LoadedMotion loadMotion(string projectDir, string file)
 {
     auto lm = new LoadedMotion;
+    lm.projectDir = projectDir;
+    lm.file = file;
     immutable root = resourceRoot();
     lm.work = buildPath(tempDir(), "dcad-motion-" ~ processId.to!string);
     mkdirRecurse(lm.work);

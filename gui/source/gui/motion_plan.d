@@ -68,6 +68,7 @@ struct PlanResult
     string text;
     Decomposition plan;
     string[] stuck;
+    string summary;       // the order of moves, without the source
     string source;        // the generated motion module
 }
 
@@ -233,11 +234,39 @@ PlanResult planMotion(LoadedMotion lm, string title)
     foreach (i; 0 .. n) result.plan.ids ~= lm.parts[i].id;
     result.plan.stages = stages;
     result.ok = true;
-    result.source = motionSource(result.plan, title, "the motion planner");
+    // Keep the file's own module name and assembly import, so the result can
+    // replace a nested element's motion.d (joints.foo.motion) as it is.
+    string moduleLine, assemblyImport;
+    try
+    {
+        import std.file : readText;
+        import std.path : buildPath;
+        import std.string : splitLines, strip, startsWith, indexOf, chomp;
+        foreach (line; readText(buildPath(lm.projectDir, title)).splitLines)
+        {
+            immutable t = line.strip;
+            if (!moduleLine.length && t.startsWith("module ")) moduleLine = t;
+            else if (!assemblyImport.length && t.startsWith("import ")
+                     && t.indexOf("assembly") >= 0 && t.indexOf(':') > 0)
+            {
+                // `import a.b.assembly : x;` or `: jointParts = x;` -> the
+                // alias the generated module calls.
+                auto colon = t.indexOf(':');
+                auto names = t[colon + 1 .. $].strip.chomp(";").strip;
+                auto sym = names.indexOf('=') >= 0
+                    ? names[names.indexOf('=') + 1 .. $].strip : names;
+                assemblyImport = t[0 .. colon].strip ~ " : jointParts = " ~ sym ~ ";";
+            }
+        }
+    }
+    catch (Exception) {}
+    result.source = motionSource(result.plan, title, "the motion planner",
+                                 moduleLine, assemblyImport);
     result.text = format("Collision-free take-apart found: %d move(s) for %d "
         ~ "part(s), in this order:\n", stages.length, n)
-        ~ steps.map!(s => "  " ~ s).array.join("\n")
-        ~ "\n\nmotion module (replace motion.d with it, or use --out <file>):\n\n"
+        ~ steps.map!(s => "  " ~ s).array.join("\n");
+    result.summary = result.text;
+    result.text ~= "\n\nmotion module (replace motion.d with it, or use --out <file>):\n\n"
         ~ result.source;
     return result;
 }
@@ -283,7 +312,8 @@ bool handlePlanArg(string[] args, out int code, string projectOption = null)
         {
             import std.file : write;
             write(outFile, r.source);
-            r.text ~= "\n\nwritten to " ~ outFile;
+            r.text = r.summary ~ "\n\nwritten to " ~ outFile
+                ~ " (same module and imports as the file it was planned from)";
         }
         if (json)
         {
