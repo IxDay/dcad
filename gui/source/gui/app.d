@@ -1908,6 +1908,7 @@ void guiMain(string[] args)
     }
 
     FeatureEdge[] soloFeatures;   // feature quotes of a single-element view
+    AngleMark[] soloAngles;       // non-right angles of a single-element view
     FeatureEdge[] hoverFeatures;  // feature quotes of the hovered piece
 
     /// Feature dimensions (tenon, mortise, shoulders) of a shape, from its
@@ -2029,6 +2030,7 @@ void guiMain(string[] args)
                 dimElements ~= Element(baseName(currentFile),
                                        currentShape.bounds());
             soloFeatures = null;
+            soloAngles = null;
             hoverFeatures = null;
             if (dimElements.length == 1)
             {
@@ -2045,7 +2047,20 @@ void guiMain(string[] args)
                 else
                     soloShape = cast(const(void)*)&currentShape.native();
                 soloFeatures = featuresOf(soloShape, dimElements[0].box);
-                dlog("feature quotes of %s: %d", currentFile, soloFeatures.length);
+                if (soloShape !is null)
+                {
+                    // Angles belong to the piece view: every crease that is
+                    // not a right angle, marked where it is.
+                    DcadMesh m;
+                    if (dcad_mesh_shape(soloShape, deflection, &m) == 0)
+                    {
+                        scope(exit) dcad_mesh_free(&m);
+                        immutable n = cast(size_t) m.triangles * 9;
+                        soloAngles = oddAngles(m.vertices[0 .. n], m.normals[0 .. n]);
+                    }
+                }
+                dlog("feature quotes of %s: %d, angles: %d", currentFile,
+                     soloFeatures.length, soloAngles.length);
                 foreach (f; soloFeatures)
                     dlog("  feature %.1f along %s at (%.0f, %.0f, %.0f)", f.length,
                          f.b[0] != f.a[0] ? "X" : f.b[1] != f.a[1] ? "Y" : "Z",
@@ -3822,10 +3837,38 @@ void guiMain(string[] args)
 
                 // A single element also shows its features: a tenon's size, a
                 // mortise, a shoulder (teal).
+                void angleMark(AngleMark mark, double[3] po)
+                {
+                    double[3] mid = [
+                        (mark.a[0] + mark.b[0]) / 2 + po[0],
+                        (mark.a[1] + mark.b[1]) / 2 + po[1],
+                        (mark.a[2] + mark.b[2]) / 2 + po[2]];
+                    float ax, ay, bx2, by2, mx, my;
+                    if (toScreen([mark.a[0] + po[0], mark.a[1] + po[1],
+                                  mark.a[2] + po[2]], ax, ay) &&
+                        toScreen([mark.b[0] + po[0], mark.b[1] + po[1],
+                                  mark.b[2] + po[2]], bx2, by2) &&
+                        toScreen(mid, mx, my))
+                    {
+                        // The crease itself in violet, the angle beside it.
+                        dcad_gui_overlay_line(ax, ay, bx2, by2,
+                                              0.55f, 0.15f, 0.75f, 1, 3);
+                        dcad_gui_overlay_text(mx + px(5), my - px(14),
+                            formatDegrees(mark.degrees).toStringz,
+                            0.55f, 0.15f, 0.75f, 1);
+                    }
+                }
+                // The piece view carries the detail: tenons, mortises and
+                // shoulders (teal) and every angle that is not 90 degrees.
+                // The assembly view keeps only width, depth and length.
                 if (dimElements.length == 1)
+                {
                     foreach (f; soloFeatures)
                         dimLine(f.a, f.b, formatMm(f.length),
                                 0.10f, 0.50f, 0.45f);
+                    foreach (mark; soloAngles)
+                        angleMark(mark, [0.0, 0.0, 0.0]);
+                }
 
                 // Hovering a part in the list shows all of its dimensions,
                 // even with the Dimensions overlay off: its three sizes
@@ -3834,77 +3877,15 @@ void guiMain(string[] args)
                 {
                     immutable hp = cast(size_t) hoverDimPart;
                     immutable bx = posed[hp].box;
-                    // In a big assembly the hovered piece shows only its name
-                    // and three sizes: gaps to every neighbour and every odd
-                    // angle would bury it. A small assembly keeps the three
-                    // nearest gaps and the angles.
-                    immutable crowded = posed.length > 12;
-                    if (!showDims && !crowded)
-                    {
-                        auto near = gapsBetween(posed).filter!(
-                            g => g.a == hp || g.b == hp).array;
-                        near.sort!((x, y) => x.distance < y.distance);
-                        foreach (gap; near[0 .. near.length < 3 ? near.length : 3])
-                            dimLine(gap.from, gap.to, formatMm(gap.distance),
-                                    0.0f, 0.40f, 0.80f);
-                    }
+                    // Hovering an assembled piece shows only its name and its
+                    // three sizes (length, width, depth): gaps, angles and
+                    // cuts are read in the piece's own view (click it).
                     dimLine([bx[0], bx[1], bx[2]], [bx[3], bx[1], bx[2]],
                             formatMm(size(bx, 0)), 0.90f, 0.45f, 0.0f);
                     dimLine([bx[3], bx[1], bx[2]], [bx[3], bx[4], bx[2]],
                             formatMm(size(bx, 1)), 0.90f, 0.45f, 0.0f);
                     dimLine([bx[0], bx[1], bx[2]], [bx[0], bx[1], bx[5]],
                             formatMm(size(bx, 2)), 0.90f, 0.45f, 0.0f);
-                    // Every angle that is not 90 degrees, at its edge.
-                    if (!crowded && hoverAnglesPart != hoverDimPart)
-                    {
-                        hoverAnglesPart = hoverDimPart;
-                        hoverAngles = null;
-                        hoverFeatures = featuresOf(host.animPartShape(hoverDimPart),
-                                                   dimElements[hoverDimPart].box);
-                        auto shape = host.animPartShape(hoverDimPart);
-                        if (shape !is null)
-                        {
-                            DcadMesh m;
-                            if (dcad_mesh_shape(shape, deflection, &m) == 0)
-                            {
-                                scope(exit) dcad_mesh_free(&m);
-                                immutable n = cast(size_t) m.triangles * 9;
-                                hoverAngles = oddAngles(m.vertices[0 .. n],
-                                                        m.normals[0 .. n]);
-                                dlog("angles of part %d: %d marks", hoverDimPart, hoverAngles.length);
-                            }
-                        }
-                    }
-                    immutable po = poseOffsets.length >= (hp + 1) * 3
-                        ? [poseOffsets[hp * 3], poseOffsets[hp * 3 + 1],
-                           poseOffsets[hp * 3 + 2]] : [0.0, 0.0, 0.0];
-                    if (!crowded)
-                        foreach (f; hoverFeatures)
-                            dimLine([f.a[0] + po[0], f.a[1] + po[1], f.a[2] + po[2]],
-                                    [f.b[0] + po[0], f.b[1] + po[1], f.b[2] + po[2]],
-                                    formatMm(f.length), 0.10f, 0.50f, 0.45f);
-                    foreach (mark; crowded ? null : hoverAngles)
-                    {
-                        double[3] mid = [
-                            (mark.a[0] + mark.b[0]) / 2 + po[0],
-                            (mark.a[1] + mark.b[1]) / 2 + po[1],
-                            (mark.a[2] + mark.b[2]) / 2 + po[2]];
-                        float ax, ay, bx2, by2, mx, my;
-                        if (toScreen([mark.a[0] + po[0], mark.a[1] + po[1],
-                                      mark.a[2] + po[2]], ax, ay) &&
-                            toScreen([mark.b[0] + po[0], mark.b[1] + po[1],
-                                      mark.b[2] + po[2]], bx2, by2) &&
-                            toScreen(mid, mx, my))
-                        {
-                            // The crease itself in violet, the angle beside it.
-                            dcad_gui_overlay_line(ax, ay, bx2, by2,
-                                                  0.55f, 0.15f, 0.75f, 1, 3);
-                            dcad_gui_overlay_text(mx + px(5), my - px(14),
-                                formatDegrees(mark.degrees).toStringz,
-                                0.55f, 0.15f, 0.75f, 1);
-                        }
-                    }
-
                     float tx, ty;
                     if (toScreen([(bx[0] + bx[3]) / 2, (bx[1] + bx[4]) / 2,
                                   bx[5]], tx, ty))
