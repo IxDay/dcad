@@ -2346,7 +2346,40 @@ void guiMain(string[] args)
         if (chosen is null) return;
         string err;
         if (svg)
-            err = exportSvg(host, currentShape, chosen, project.name);
+        {
+            // The report covers the whole directory of the open file: its
+            // assembly (assembly.d, motion.d or main.d) gives every piece.
+            // When the open file is not that assembly it is run on its own.
+            ScriptHost source = host;
+            string title = project.name;
+            immutable dir = dirName(currentFile);
+            if (host.animPartCount() < 2 && dir != ".")
+            {
+                foreach (cand; ["assembly.d", "motion.d", "main.d"])
+                {
+                    immutable rel = buildPath(dir, cand);
+                    if (!exists(buildPath(projectRoot, rel))) continue;
+                    status = "Exporting " ~ dir ~ " ...";
+                    try
+                    {
+                        auto other = new ScriptHost(buildPath(workDir, "svg-export"),
+                                                    root, projectRoot);
+                        mkdirRecurse(buildPath(workDir, "svg-export"));
+                        auto r = other.run(readText(buildPath(projectRoot, rel)));
+                        if (r.ok() && other.animPartCount() > 0)
+                        {
+                            source = other;
+                            title = baseName(dir);
+                            break;
+                        }
+                    }
+                    catch (Exception) {}
+                }
+            }
+            else if (dir != ".")
+                title = baseName(dir);
+            err = exportSvg(source, currentShape, chosen, title);
+        }
         else
         {
             GlbOptions glb;
